@@ -55,7 +55,8 @@ def install(saver: BaseCheckpointSaver | None) -> None:
 def thread_config(state: dict) -> dict | None:
     if _runner is None or not state.get("request_id"):
         return None
-    thread = f"{state.get('tenant_id', '')}:{state.get('user_id', '')}:{state['request_id']}"
+    # Older snapshots can contain evidence collected before tenant ACL enforcement.
+    thread = f"tenant-acl-v2:{state.get('tenant_id', '')}:{state.get('user_id', '')}:{state['request_id']}"
     return {"configurable": {"thread_id": thread}}
 
 

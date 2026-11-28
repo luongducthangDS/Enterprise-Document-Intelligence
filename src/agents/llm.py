@@ -1,7 +1,17 @@
 import asyncio
+import json
+import logging
+import threading
+from collections.abc import Callable
+from typing import Any
+
+import requests
 
 from src.config import get_settings
 from src.services.fpt_client import chat_completion
+from src.services.resilience import CircuitBreaker
+
+logger = logging.getLogger(__name__)
 
 
 def thinking_arg(enabled: bool) -> bool | None:
@@ -12,6 +22,25 @@ def thinking_arg(enabled: bool) -> bool | None:
     một hành vi mới cần đo lại. Chỉ khi tắt mới gửi field xuống gateway.
     """
     return None if enabled else False
+
+
+def structured_format(name: str, schema: dict) -> dict | None:
+    """`response_format` cho gateway — theo khả năng đã biết của từng provider.
+
+    - OpenAI/Gemini: JSON Schema đầy đủ (`strict`) để model bị ràng buộc kiểu và
+      enum, không chỉ "phải là JSON".
+    - FPT Marketplace (đường GLM/DeepSeek): `json_object` — chỉ ràng buộc cú
+      pháp, không ràng buộc schema. Gateway không nhận field này thì
+      `_post_chat_completion` tự bỏ và gọi lại.
+
+    `None` khi STRUCTURED_OUTPUTS=false: mọi call site quay về parse prompt như cũ.
+    """
+    settings = get_settings()
+    if not settings.structured_outputs:
+        return None
+    if settings.llm_provider in ("gemini", "openai"):
+        return {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}}
+    return {"type": "json_object"}
 
 
 def _gemini_chat_model(model: str | None) -> str:
@@ -167,6 +196,7 @@ async def acall_llm(
     api_key: str | None = None,
     timeout: int = 30,
     retries: int = 0,
+    response_format: dict | None = None,
 ) -> str:
     """Gọi LLM (OpenAI hoặc FPT.AI Marketplace) mà không block event loop —
     fpt_client.chat_completion dùng requests đồng bộ nên chạy trong thread pool.
@@ -176,21 +206,173 @@ async def acall_llm(
 
     `enable_thinking=None` giữ nguyên mặc định của model; `False` tắt
     chain-of-thought (xem fpt_client._post_chat_completion để biết số đo).
+
+    Fallback (LLM_FALLBACK_PROVIDER) chỉ kích hoạt khi caller KHÔNG tự ghim
+    endpoint. Truyền base_url/api_key là dấu hiệu "tôi đang đo đúng provider
+    này" (A/B model, judge của eval) — tráo sang provider khác ở đó sẽ làm hỏng
+    chính phép đo, nên các call đó luôn raise lỗi gốc.
     """
     effective_model, effective_base_url, effective_api_key = resolve_llm_endpoint(
         model=model,
         base_url=base_url,
         api_key=api_key,
     )
-    return await asyncio.to_thread(
-        chat_completion,
-        system,
-        user,
-        model=effective_model,
-        base_url=effective_base_url,
-        api_key=effective_api_key,
-        temperature=temperature,
-        enable_thinking=enable_thinking,
-        timeout=timeout,
-        retries=retries,
-    )
+
+    def _call(target_model: str, target_base_url: str, target_key: str, target_timeout: int) -> Any:
+        return asyncio.to_thread(
+            chat_completion,
+            system,
+            user,
+            model=target_model,
+            base_url=target_base_url,
+            api_key=target_key,
+            temperature=temperature,
+            enable_thinking=enable_thinking,
+            timeout=target_timeout,
+            retries=retries,
+            response_format=response_format,
+        )
+
+    fallback = None if (base_url or api_key) else resolve_fallback_endpoint(model)
+    if fallback is None:
+        return await _call(effective_model, effective_base_url, effective_api_key, timeout)
+
+    fallback_model, fallback_base_url, fallback_key = fallback
+    breaker = _breaker_for(effective_base_url, effective_model)
+
+    if not breaker.allow():
+        logger.info(
+            "[llm_fallback] "
+            + json.dumps(
+                {"skipped_primary": f"{effective_model}@{effective_base_url}", "breaker": breaker.state, "fallback_model": fallback_model},
+                ensure_ascii=False,
+            )
+        )
+        return await _call_fallback(
+            _call, fallback_model, fallback_base_url, fallback_key, _fallback_timeout(timeout), cause=None
+        )
+
+    try:
+        answer = await _call(effective_model, effective_base_url, effective_api_key, timeout)
+    except Exception as exc:
+        if not is_provider_failure(exc):
+            breaker.release_probe()
+            raise
+        breaker.record_failure()
+        logger.warning(
+            "[llm_fallback] "
+            + json.dumps(
+                {
+                    "primary": f"{effective_model}@{effective_base_url}",
+                    "error": _describe(exc),
+                    "breaker": breaker.state,
+                    "fallback_model": fallback_model,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return await _call_fallback(
+            _call, fallback_model, fallback_base_url, fallback_key, _fallback_timeout(timeout), cause=exc
+        )
+
+    breaker.record_success()
+    return answer
+
+
+async def _call_fallback(
+    call: Callable[[str, str, str, int], Any],
+    model: str,
+    base_url: str,
+    api_key: str,
+    timeout: int,
+    cause: BaseException | None,
+) -> Any:
+    try:
+        return await call(model, base_url, api_key, timeout)
+    except Exception as exc:
+        # Giữ nguyên lỗi gốc trong chuỗi `__cause__` để log không mất dấu
+        # provider chính đã hỏng vì lý do gì.
+        raise exc from cause
+
+
+def _fallback_timeout(primary_timeout: int) -> int:
+    settings = get_settings()
+    configured = settings.llm_fallback_timeout_s
+    return configured if configured > 0 else primary_timeout
+
+
+# Lỗi thuộc về PROVIDER, không thuộc về nội dung request. 400/422 cố tình
+# không nằm ở đây: payload sai thì provider nào cũng từ chối.
+_FALLBACK_STATUS = {401, 403, 404, 408, 429, 500, 502, 503, 504, 524}
+
+
+def is_provider_failure(exc: BaseException) -> bool:
+    if isinstance(exc, requests.exceptions.HTTPError):
+        status = exc.response.status_code if exc.response is not None else None
+        return status is None or status >= 500 or status in _FALLBACK_STATUS
+    # Timeout, connection reset, DNS: không có response để phân loại.
+    return isinstance(exc, requests.exceptions.RequestException)
+
+
+def _describe(exc: BaseException) -> str:
+    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
+
+
+_BREAKERS: dict[tuple[str, str], CircuitBreaker] = {}
+_BREAKERS_LOCK = threading.Lock()
+
+
+def _breaker_for(base_url: str, model: str) -> CircuitBreaker:
+    key = (base_url, model)
+    with _BREAKERS_LOCK:
+        breaker = _BREAKERS.get(key)
+        if breaker is None:
+            settings = get_settings()
+            breaker = CircuitBreaker(
+                name=f"llm:{model}@{base_url}",
+                failure_threshold=settings.llm_breaker_failures,
+                cooldown_s=settings.llm_breaker_cooldown_s,
+            )
+            _BREAKERS[key] = breaker
+        return breaker
+
+
+def reset_breakers() -> None:
+    """Xoá breaker trong bộ nhớ (dùng cho test và khi smoke sau khi đổi credential)."""
+    with _BREAKERS_LOCK:
+        _BREAKERS.clear()
+
+
+def resolve_fallback_endpoint(model: str | None = None) -> tuple[str, str, str] | None:
+    """Endpoint dự phòng cho chat LLM, hoặc None khi chưa cấu hình.
+
+    Model được map theo vai giống endpoint chính: fallback Gemini nhận
+    `gemini_fast_model` cho các call site dùng model phân loại, để router không
+    đột nhiên chạy bằng model đắt hơn 10x khi provider chính chết.
+    """
+    settings = get_settings()
+    provider = settings.llm_fallback_provider.strip().lower()
+    if not provider:
+        return None
+
+    if provider == "gemini":
+        base_url = settings.llm_fallback_base_url or settings.gemini_base_url
+        api_key = settings.llm_fallback_api_key or settings.gemini_api_key
+        target = settings.llm_fallback_model or _gemini_chat_model(model)
+    elif provider == "fpt":
+        base_url = settings.llm_fallback_base_url or settings.fpt_base_url
+        api_key = settings.llm_fallback_api_key or settings.fpt_api_key
+        target = settings.llm_fallback_model or model or settings.llm_model
+    else:
+        base_url = settings.llm_fallback_base_url or settings.openai_base_url
+        api_key = settings.llm_fallback_api_key or settings.openai_api_key
+        target = settings.llm_fallback_model or model or "gpt-4o"
+
+    if not api_key:
+        # Cấu hình nửa vời không được biến thành lỗi lúc chạy: không có key thì
+        # coi như tắt fallback và để lỗi provider chính nổi lên như cũ.
+        logger.warning("[llm_fallback] provider=%s nhưng thiếu API key; fallback tắt", provider)
+        return None
+    return target, base_url, api_key

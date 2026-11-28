@@ -11,6 +11,7 @@ from src.security.models import (
     UserContext,
     UserRole,
 )
+from src.security.tenant_resolver import validate_tenant_id
 
 
 def runtime_upload_access_filters(user: UserContext) -> list[dict]:
@@ -32,24 +33,28 @@ def _role_policy_allows_scope(policies: dict, role: str, scope: str) -> bool:
 
 def runtime_upload_access_condition(user: UserContext) -> dict:
     """Build fail-closed ACL predicates for runtime-uploaded documents."""
-    runtime = {"authorization_source": "RUNTIME_UPLOAD"}
+    try:
+        tenant = validate_tenant_id(user.tenant_id)
+    except ValueError:
+        return {"$or": []}
+    runtime = [{"authorization_source": "RUNTIME_UPLOAD"}, {"tenant": tenant}]
     role = user.role.value if isinstance(user.role, UserRole) else str(user.role).upper()
     department = {"department": canonical_department(user.department)}
 
     if role == UserRole.SUPER_ADMIN.value or "admin" in user.permissions:
-        return {"$or": [runtime]}
+        return {"$or": [{"$and": runtime}]}
 
     policies = get_authorization_engine().policies
     grants: list[dict] = []
     if _role_policy_allows_scope(policies, role, AccessScope.COMPANY_WIDE.value):
-        grants.append({"$and": [runtime, {"access_scope": AccessScope.COMPANY_WIDE.value}]})
+        grants.append({"$and": [*runtime, {"access_scope": AccessScope.COMPANY_WIDE.value}]})
     if _role_policy_allows_scope(policies, role, AccessScope.DEPARTMENT.value):
-        grants.append({"$and": [runtime, department, {"access_scope": AccessScope.DEPARTMENT.value}]})
+        grants.append({"$and": [*runtime, department, {"access_scope": AccessScope.DEPARTMENT.value}]})
     if _role_policy_allows_scope(policies, role, AccessScope.ROLE.value):
         grants.append(
             {
                 "$and": [
-                    runtime,
+                    *runtime,
                     department,
                     {"access_scope": AccessScope.ROLE.value},
                     {"authorized_role": role},
@@ -59,7 +64,7 @@ def runtime_upload_access_condition(user: UserContext) -> dict:
     grants.append(
         {
             "$and": [
-                runtime,
+                *runtime,
                 {"access_scope": AccessScope.RESTRICTED.value},
                 {"owner_user_id": user.user_id},
             ]
@@ -97,10 +102,16 @@ def runtime_upload_metadata_allowed(user: UserContext, metadata: dict[str, Any])
     """Evaluate runtime-upload ACL for candidates fetched outside query filters."""
     if metadata.get("authorization_source") != "RUNTIME_UPLOAD":
         return False
+    try:
+        if metadata.get("tenant") != validate_tenant_id(user.tenant_id):
+            return False
+    except ValueError:
+        return False
     # File đã có trong registry thì registry là nguồn sự thật duy nhất: metadata
     # trong Chroma có thể cũ/sai (09/11: 33 chunk 13-QD-ABC ghi COMPANY_WIDE trong
     # khi registry ghi DEPARTMENT/ACCOUNTING, lộ cho mọi phòng ban).
-    if str(metadata.get("source_file") or "") in registered_source_files():
+    source_file = str(metadata.get("source_file") or "")
+    if not source_file or source_file in registered_source_files():
         return False
 
     role = user.role.value if isinstance(user.role, UserRole) else str(user.role).upper()
@@ -290,11 +301,17 @@ class AuthorizationEngine:
         include_disabled: bool = False,
     ) -> list[str]:
         """Trả về danh sách source_file được phép truy xuất cho User hiện tại."""
+        try:
+            tenant = validate_tenant_id(getattr(user, "tenant_id", ""))
+        except ValueError:
+            return []
         if registry_rows is None:
             registry_rows = registry_rows_snapshot()
 
         allowed_files: list[str] = []
         for r in registry_rows:
+            if str(getattr(r, "tenant", "") or "").strip().lower() != tenant:
+                continue
             if not include_disabled:
                 if not getattr(r, "retrieval_enabled", True) or getattr(r, "publication_status", "active") != "active":
                     continue

@@ -20,11 +20,12 @@ from src.agents.graph import agent
 from src.config import Settings, get_settings
 from src.evaluation.scoring import (
     aggregate_metrics,
-    citation_scores,
-    context_found,
+    effective_retrieval_k,
     evaluate_quality_gate,
-    judge_answer,
+    evaluation_agent_input,
     passed_for_type,
+    retrieval_diagnostics,
+    score_in_scope,
 )
 from src.models.schemas import EvaluationJobRequest
 from src.workers.jobs import ProgressCallback
@@ -74,11 +75,6 @@ def load_dataset(dataset_id: str, settings: Settings) -> tuple[list[dict], dict]
     return items, qrels
 
 
-def effective_retrieval_k(settings: Settings) -> int:
-    """Số chunk thực sự đưa vào generate — recall được đo trên đúng con số này."""
-    return settings.rerank_top_k if settings.use_reranker else settings.retrieval_top_k
-
-
 async def _run_one(item: dict, semaphore: asyncio.Semaphore, qrels: dict, settings: Settings) -> dict:
     """Bọc TOÀN BỘ trong 1 try/except: lỗi mạng thoáng qua ở bất kỳ bước nào
     (kể cả judge) chỉ hỏng đúng 1 câu, không giết cả run."""
@@ -87,21 +83,23 @@ async def _run_one(item: dict, semaphore: asyncio.Semaphore, qrels: dict, settin
     async with semaphore:
         t0 = time.perf_counter()
         try:
-            result = await agent.ainvoke({"query": item["question"]})
+            result = await agent.ainvoke(evaluation_agent_input(item))
             latency_ms = (time.perf_counter() - t0) * 1000
 
-            context_ok = False
-            answer_ok = False
-            has_citation = False
-            citation_correctness = None
+            scores = {
+                "context_found": False,
+                "answer_correct": False,
+                "has_citation": False,
+                "citation_correctness": None,
+            }
             if item_type == "in_scope":
-                context_ok = context_found(item, result.get("retrieved_chunks", []), qrels)
-                answer_ok = await judge_answer(
-                    item["question"], result.get("response", ""), item.get("expected_answer", ""), settings
-                )
-                has_citation, citation_correctness = citation_scores(item, result.get("citations", []), qrels)
+                scores = await score_in_scope(item, result, qrels, settings)
 
-            passed = passed_for_type(item_type, result, context_ok=context_ok, answer_ok=answer_ok)
+            passed = passed_for_type(
+                item_type, result,
+                context_ok=bool(scores["context_found"]),
+                answer_ok=bool(scores["answer_correct"]),
+            )
         except Exception as exc:  # noqa: BLE001 — ghi nhận lỗi thay vì crash cả batch
             logger.warning("Eval case %s lỗi: %s", item.get("id"), exc)
             return {**base, "error": f"{type(exc).__name__}: {exc}", "passed": False, "latency_ms": None}
@@ -114,12 +112,11 @@ async def _run_one(item: dict, semaphore: asyncio.Semaphore, qrels: dict, settin
         "escalate_reason": result.get("escalate_reason"),
         "needs_clarification": result.get("needs_clarification", False),
         "confidence_score": result.get("confidence_score"),
-        "context_found": context_ok,
-        "answer_correct": answer_ok,
-        "has_citation": has_citation,
-        "citation_correctness": citation_correctness,
         "num_retrieved_chunks": len(result.get("retrieved_chunks", [])),
+        "retrieved_chunk_ids": [chunk.get("chunk_id") for chunk in result.get("retrieved_chunks", [])],
         "latency_ms": round(latency_ms, 1),
+        **retrieval_diagnostics(result),
+        **scores,
     }
 
 
@@ -162,7 +159,7 @@ async def run_evaluation(
 
     metrics = aggregate_metrics(results, effective_retrieval_k(settings))
     quality_gate, gate_details = evaluate_quality_gate(metrics, settings)
-    errors = [r for r in results if r.get("error")]
+    errors = [r for r in results if r.get("error") or r.get("judge_error")]
 
     logger.info(
         "Evaluation %s: dataset=%s, %d/%d pass, gate=%s",

@@ -39,8 +39,8 @@ from src.ingestion.indexer import (
     collection_name_for_department,
     delete_by_source_stem,
     disable_retrieval_by_source_stem,
-    get_chroma_client,
     get_collection,
+    get_vector_client,
     upsert_chunks,
 )
 from src.ingestion.metadata import Chunk
@@ -166,7 +166,7 @@ def _index_chunks(chunks: list[Chunk], settings: Settings) -> int:
 
     emb_model, emb_base_url, emb_api_key = resolve_embedding_endpoint()
     print(f"[DOC-INGESTION] Embedding {len(chunks)} chunks with model={emb_model}, base_url={emb_base_url}")
-    client = get_chroma_client(settings)
+    client = get_vector_client(settings)
     collection_name = collection_name_for_chunks(chunks, settings)
     print(f"[DOC-INGESTION] Indexing official into Chroma collection: {collection_name}")
     collection = get_collection(client, collection_name)
@@ -211,7 +211,7 @@ async def run_ingestion(
         staging_collection_name = f"{target_collection_name}_staging"
         print(f"[DOC-INGESTION] Checking fast staging promote from {staging_collection_name} for stem={staging_stem}")
         try:
-            client = get_chroma_client(settings)
+            client = get_vector_client(settings)
             staging_collection = get_collection(client, staging_collection_name)
             staging_data = staging_collection.get(
                 where={"$and": [{"source_stem": staging_stem}, {"tenant": tenant}]},
@@ -379,7 +379,7 @@ async def run_ingestion(
         try:
             print(f"[DOC-INGESTION] Cleaning staging vectors: {request.staging_source_stem}")
             staging_collection = get_collection(
-                get_chroma_client(settings), f"{collection_name}_staging"
+                get_vector_client(settings), f"{collection_name}_staging"
             )
             delete_by_source_stem(staging_collection, request.staging_source_stem, tenant)
         except Exception as exc:  # cleanup must not invalidate a successful publication

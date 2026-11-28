@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 Intent = Literal["greeting", "capability_discovery", "hr_question", "ambiguous", "out_of_scope_or_personal", "pure_statutory"]
 
@@ -33,6 +33,10 @@ AnswerType = Literal["general_policy", "personalized", "not_applicable"]
 
 
 class RetrievedChunk(TypedDict):
+    hybrid_rank: NotRequired[int]
+    fallback_rank: NotRequired[int]
+    cited_chunk_ids: NotRequired[list[str]]
+    cited_text: NotRequired[str]
     chunk_id: str
     text: str
     source_file: str
@@ -81,6 +85,7 @@ class RetrievedChunk(TypedDict):
 
 class Citation(TypedDict):
     chunk_id: str
+    cited_chunk_ids: NotRequired[list[str]]
     source_file: str
     title: str
     department: str
@@ -117,6 +122,7 @@ class AgentState(TypedDict, total=False):
     """
 
     query: str
+    retrieval_verification_required: bool
     tenant_id: str
     user_id: str
     department: str
@@ -211,3 +217,9 @@ class AgentState(TypedDict, total=False):
     verifier_latency_ms: int
     whitelist_shadow_would_block: bool
     whitelist_blocked: bool
+
+
+def unverified_retrieval_rank(chunk: RetrievedChunk) -> int | None:
+    if chunk.get("score") is not None:
+        return None
+    return chunk.get("fallback_rank") or chunk.get("hybrid_rank")

@@ -13,7 +13,7 @@ import warnings
 from collections.abc import Generator
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -44,7 +44,6 @@ def get_database_url() -> str:
         return _normalise_postgres_url(database_url)
 
     # 3. Fallback: SQLite in-memory chỉ dùng trong pytest
-    import warnings
     warnings.warn(
         "[Knowledge DB] Không tìm thấy DATABASE_URL — dùng SQLite in-memory (test-only). "
         "Hãy set biến môi trường DATABASE_URL hoặc KNOWLEDGE_DATABASE_URL cho production.",
@@ -106,7 +105,7 @@ _SessionFactory: sessionmaker[Session] | None = None
 
 def init_db(engine: Engine | None = None, db_url: str | None = None) -> Engine:
     """Khởi tạo toàn bộ bảng trong Database (create_all idempotent).
-    
+
     Với PostgreSQL/Supabase: tự động tạo schema 'knowledge' nếu chưa tồn tại
     để tách biệt hoàn toàn với schema 'public' của backend.
     """
@@ -124,9 +123,9 @@ def init_db(engine: Engine | None = None, db_url: str | None = None) -> Engine:
 
     # PostgreSQL: tạo schema 'knowledge' và áp dụng cho tất cả tables
     if not engine.url.drivername.startswith("sqlite"):
-        with engine.connect() as conn:
-            conn.execute(text("CREATE SCHEMA IF NOT EXISTS knowledge"))
-            conn.commit()
+        with engine.begin() as conn:
+            if not inspect(conn).has_schema("knowledge"):
+                conn.execute(text("CREATE SCHEMA IF NOT EXISTS knowledge"))
         apply_schema("knowledge")
     else:
         apply_schema(None)

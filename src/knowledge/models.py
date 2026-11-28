@@ -16,19 +16,17 @@ ngăn chặn tuyệt đối việc liên kết hoặc tham chiếu chéo giữa 
 from __future__ import annotations
 
 import enum
-from datetime import datetime, timezone
-from typing import Any
+from datetime import UTC, datetime
 
 from sqlalchemy import (
+    JSON,
     Column,
-    Date,
     DateTime,
     Float,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
     Integer,
-    JSON,
     MetaData,
     String,
     Text,
@@ -108,7 +106,7 @@ class Tenant(Base):
     slug = Column(String(64), unique=True, nullable=False, index=True)
     name = Column(String(255), nullable=False)
     status = Column(String(32), default="ACTIVE", nullable=False)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False)
 
     documents = relationship("Document", back_populates="tenant", cascade="all, delete-orphan")
 
@@ -126,7 +124,7 @@ class Document(Base):
     access_scope = Column(String(32), default="COMPANY_WIDE", nullable=False)
     owner_department = Column(String(64), default="GENERAL", nullable=False)
     status = Column(String(32), default="ACTIVE", nullable=False)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False)
 
     tenant = relationship("Tenant", back_populates="documents")
     versions = relationship("DocumentVersion", back_populates="document", cascade="all, delete-orphan")
@@ -153,7 +151,7 @@ class DocumentVersion(Base):
     referenced_document_codes = Column(JSON, default=list, nullable=False)
     version_source = Column(String(64), default="OFFICIAL", nullable=False)
     indexed_at = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False)
 
     document = relationship("Document", back_populates="versions")
     chunks = relationship("ChunkRecord", back_populates="version", cascade="all, delete-orphan")
@@ -207,7 +205,7 @@ class KnowledgeItem(Base):
     tenant_id = Column(String(64), nullable=False)
     version_id = Column(String(64), nullable=False)
     item_type = Column(String(32), nullable=False)  # DECISION | POLICY_RULE | ACTION_ITEM...
-    
+
     # First-class reasoning columns
     subject = Column(String(128), nullable=True, index=True)
     predicate = Column(String(128), nullable=True, index=True)
@@ -218,13 +216,13 @@ class KnowledgeItem(Base):
     effective_from_ymd = Column(Integer, default=1, nullable=False)
     effective_to_ymd = Column(Integer, default=99991231, nullable=False)
     status = Column(String(32), default="ACTIVE", nullable=False)  # ACTIVE | SUPERSEDED | REVOKED
-    
+
     statement = Column(Text, nullable=False)
     structured_payload = Column(JSON, default=dict, nullable=False)
     confidence_score = Column(Float, default=1.0, nullable=False)
     review_status = Column(String(32), default=ReviewStatus.AUTO_EXTRACTED.value, nullable=False)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
-    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC), onupdate=lambda: datetime.now(UTC), nullable=False)
 
     version = relationship("DocumentVersion", back_populates="knowledge_items", overlaps="chunks")
     evidence_records = relationship("EvidenceRecord", back_populates="knowledge_item", cascade="all, delete-orphan", overlaps="chunk,evidence_records")
@@ -259,7 +257,7 @@ class KnowledgeRelation(Base):
     effective_from_ymd = Column(Integer, default=1, nullable=False)
     effective_to_ymd = Column(Integer, default=99991231, nullable=False)
     detection_method = Column(String(32), default="DETERMINISTIC", nullable=False)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False)
 
     __table_args__ = (
         ForeignKeyConstraint(
@@ -297,7 +295,7 @@ class EvidenceRecord(Base):
     start_char = Column(Integer, nullable=False)
     end_char = Column(Integer, nullable=False)
     quote_hash = Column(String(64), nullable=False)  # SHA256 của exact_quote_span
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False)
 
     knowledge_item = relationship("KnowledgeItem", back_populates="evidence_records", overlaps="chunk,evidence_records")
     chunk = relationship("ChunkRecord", back_populates="evidence_records", overlaps="knowledge_item,evidence_records")
@@ -332,7 +330,7 @@ class AuditLog(Base):
     entity_type = Column(String(64), nullable=False)  # knowledge_item | relation | evidence | query
     entity_id = Column(String(128), nullable=False)
     payload = Column(JSON, default=dict, nullable=False)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False)
 
     __table_args__ = (
         ForeignKeyConstraint(

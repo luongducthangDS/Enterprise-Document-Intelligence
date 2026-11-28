@@ -11,17 +11,11 @@ Nguyên tắc:
 from __future__ import annotations
 
 import re
-from typing import Any
+
 from pydantic import BaseModel, Field
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.knowledge.models import (
-    Document,
-    DocumentVersion,
-    EvidenceRecord,
-    KnowledgeItem,
-    KnowledgeRelation,
     ReviewStatus,
 )
 from src.knowledge.repository import KnowledgeRepository
@@ -62,7 +56,7 @@ class PolicyResolutionResult(BaseModel):
     target_date_ymd: int
     location: str
     role: str
-    
+
     # Traceability
     resolved_by_item_id: str
     resolved_by_document: str
@@ -70,7 +64,7 @@ class PolicyResolutionResult(BaseModel):
     effective_from_ymd: int
     effective_to_ymd: int
     scope: list[str]
-    
+
     # Quan hệ áp dụng
     is_modified: bool = False
     base_policy_item_id: str | None = None
@@ -79,13 +73,14 @@ class PolicyResolutionResult(BaseModel):
     relation_applied: str | None = None  # "MODIFIES" | "SUPERSEDES"
     relation_id: str | None = None
     relation_explanation: str = ""
-    
+
     # Bằng chứng
     evidences: list[PolicyEvidenceItem] = Field(default_factory=list)
     structured_reasoning_summary: str = ""
 
 
 import unicodedata
+
 
 def remove_vietnamese_diacritics(text: str) -> str:
     """Loại bỏ dấu tiếng Việt để so khớp chuỗi bền vững."""
@@ -320,7 +315,7 @@ def verbalize_policy_resolution(result: PolicyResolutionResult) -> str:
         return "Hệ thống không tìm thấy quy định hoặc quyết định hiện hành nào áp dụng cho yêu cầu này."
 
     val_str = f"{result.value_numeric:,.0f} {result.currency}/phòng/đêm"
-    
+
     if result.is_modified:
         text = (
             f"Theo quy định hiện hành tại NexaTech, hạn mức chi phí khách sạn/lưu trú cho Cấp Nhân viên "

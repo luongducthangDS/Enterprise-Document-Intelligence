@@ -10,15 +10,14 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.knowledge.audit import log_audit
 from src.knowledge.models import (
     KnowledgeItem,
-    KnowledgeRelation,
     RelationType,
-    ReviewStatus,
 )
 from src.knowledge.repository import KnowledgeRepository
 
@@ -47,7 +46,7 @@ def detect_knowledge_relations(
 ) -> list[dict[str, Any]]:
     """Quét toàn bộ KnowledgeItems trong Tenant và sinh quan hệ tri thức tự động."""
     repo = KnowledgeRepository(session)
-    
+
     # Lấy tất cả items hợp lệ của tenant
     stmt = (
         select(KnowledgeItem)

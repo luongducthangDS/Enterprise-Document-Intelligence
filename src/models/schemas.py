@@ -210,6 +210,7 @@ class Citation(BaseModel):
     """
 
     chunk_id: str
+    cited_chunk_ids: list[str] = Field(default_factory=list)
     source_file: str
     title: str
     page_start: int | None = None

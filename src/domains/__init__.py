@@ -95,5 +95,5 @@ def get_conversation_domain(
 
 # Tự động đăng ký các built-in domain plugins
 import src.domains.accounting  # noqa: F401, E402
-import src.domains.product  # noqa: F401, E402
 import src.domains.hr  # noqa: F401, E402
+import src.domains.product  # noqa: F401, E402

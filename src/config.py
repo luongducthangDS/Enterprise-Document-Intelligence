@@ -55,7 +55,8 @@ class Settings(BaseSettings):
     # Vector Store — "cloud" (Chroma Cloud, dùng chung cho cả team + server) hay
     # "local" (PersistentClient trên đĩa, chỉ dùng dev/test offline — KHÔNG sống
     # được trên Render vì free/standard tier không có persistent disk).
-    vector_db_backend: Literal["cloud", "local"] = "cloud"
+    vector_db_backend: Literal["cloud", "local", "pgvector"] = "cloud"
+    vector_database_url: str = ""  # Optional pgvector DSN, otherwise use DATABASE_URL.
     chroma_persist_dir: str = "./storage/vector_db"
     chroma_collection_name: str = "tenant_nexatech_knowledge"
     chroma_product_collection_name: str = "product_documents"
@@ -73,6 +74,31 @@ class Settings(BaseSettings):
     # không dùng được: phải index lại vào collection có CHROMA_COLLECTION_SUFFIX
     # (scripts/reindex_collections.py), collection cũ giữ nguyên để quay lui.
     llm_provider: Literal["auto", "fpt", "openai", "gemini"] = "auto"
+    # Provider thứ hai cho chat LLM (rỗng = tắt fallback). Chỉ nhận lỗi KHÔNG
+    # liên quan nội dung: 401/403 (key hết hiệu lực), 404 (model bị gỡ), 429
+    # (hết quota), 5xx/524, timeout/mất mạng. 400/422 KHÔNG fallback vì payload
+    # sai thì provider nào cũng từ chối — gọi thêm chỉ tốn thêm một timeout của
+    # người dùng.
+    #
+    # Vì sao tắt mặc định: fallback chỉ có nghĩa khi provider thứ hai có
+    # credential thật VÀ (với embedding) index đã được dựng bằng đúng model đó.
+    # Bật khi chưa cấu hình chỉ đổi 401 dễ hiểu thành lỗi khó đoán. Tình huống
+    # thật đã xảy ra: FPT key trả 401 từ 09/11/2026 làm cả demo lẫn eval live
+    # hỏng, trong khi Gemini key vẫn còn — đây đúng là ca fallback sinh ra để cứu.
+    #
+    # Chỉ áp dụng cho acall_llm. Call site tự chỉ định base_url/api_key (eval
+    # judge, A/B model) được coi là CỐ Ý ghim endpoint và không fallback, để một
+    # phép so sánh model không bị tráo model giữa chừng.
+    llm_fallback_provider: Literal["", "fpt", "openai", "gemini"] = ""
+    llm_fallback_model: str = ""
+    llm_fallback_base_url: str = ""
+    llm_fallback_api_key: str = ""
+    llm_fallback_timeout_s: int = 30
+    # Circuit breaker cho endpoint chính: sau N lỗi liên tiếp thì bỏ qua provider
+    # chính trong COOLDOWN giây, request đi thẳng sang fallback. Không mở breaker
+    # khi không có fallback (bỏ qua provider chính lúc đó nghĩa là không trả lời).
+    llm_breaker_failures: int = 3
+    llm_breaker_cooldown_s: float = 60.0
     gemini_api_key: str = ""
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
     gemini_model: str = "gemini-2.5-flash"
@@ -372,6 +398,7 @@ class Settings(BaseSettings):
     # Tên model trên FPT.AI Marketplace (endpoint /rerank) — KHÔNG phải repo id
     # HuggingFace: reranker chạy qua gateway, không tải model về máy.
     reranker_model: str = "bge-reranker-v2-m3"
+    local_reranker_dir: str = ""
     # Ngưỡng lọc trên relevance_score 0-1 của reranker (dùng ở grade_node).
     # Đo trên 140 câu eval (eval/results/rerank_score_distribution.json): top-1
     # score của in_scope có median 0.975 / p10 0.490, còn out_of_scope median
@@ -405,11 +432,27 @@ class Settings(BaseSettings):
     llm_429_max_wait_s: float = 0.0
     run_log_content: bool = False
 
+    # OpenTelemetry (src/observability/tracing.py) — MẶC ĐỊNH TẮT. Bật thì mỗi
+    # request là span `invoke_agent`, mỗi node LangGraph và mỗi lệnh gọi gateway
+    # là span con; `trace_id` được ghi vào run log để nối log ↔ trace.
+    # `otel_otlp_endpoint` trỏ collector (vd http://localhost:4318/v1/traces);
+    # để trống thì span in ra stdout (console exporter) để dev xem ngay.
+    otel_enabled: bool = False
+    otel_service_name: str = "p153-agent"
+    otel_otlp_endpoint: str = ""
+    otel_console: bool = False
+
     max_rewrite_retries: int = 1
     # "pipeline" = graph cố định (retrieve -> grade -> rewrite). "react" = LLM
     # tự chọn tool (search_policies / lookup_structured_policy /
     # escalate_to_human) trước khi vào generate + guardrail như cũ.
     agent_mode: str = "pipeline"
+    # Structured outputs cho node quyết định (router/condense): gửi JSON schema
+    # xuống gateway để model bị ràng buộc cú pháp thay vì "dặn trong prompt rồi
+    # parse bằng regex". Gateway từ chối `response_format` thì tự lùi về gọi
+    # thường (xem fpt_client._post_chat_completion) — cờ này chỉ để tắt hẳn khi
+    # cần rollback mà không deploy.
+    structured_outputs: bool = True
     react_max_steps: int = 4
     # Planner trước vòng react: 1 lời gọi LLM lập các bước + dạng kết quả cuối.
     # Tắt mặc định; benchmark U7 so ReAct với ReAct + planner.

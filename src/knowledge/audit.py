@@ -5,7 +5,7 @@ Lưu vết toàn bộ thao tác trích xuất, phát hiện quan hệ, phê duy�
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -34,7 +34,7 @@ def log_audit(
         entity_type=entity_type,
         entity_id=entity_id,
         payload=payload or {},
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
     session.add(log_entry)
     session.flush()

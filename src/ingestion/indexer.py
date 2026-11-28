@@ -1,9 +1,14 @@
+from threading import Lock
+
 import chromadb
 from chromadb.api.models.Collection import Collection
 
 from src.config import Settings
 from src.ingestion.metadata import Chunk
+from src.retrieval.pgvector_store import PgVectorClient, PgVectorCollection, pgvector_client
 from src.security.tenant_resolver import get_tenant_collection_name, validate_tenant_id
+
+_LOCAL_CHROMA_INIT_LOCK = Lock()
 
 
 def collection_name_for_department(
@@ -49,10 +54,20 @@ def get_chroma_client(settings: Settings) -> chromadb.ClientAPI:
             database=settings.chroma_cloud_database,
             api_key=settings.chroma_cloud_api_key,
         )
-    return chromadb.PersistentClient(path=settings.chroma_persist_dir)
+    if settings.vector_db_backend != "local":
+        raise ValueError("Select a Chroma backend for this Chroma-specific operation.")
+    # Parallel first requests can otherwise construct the same native client twice.
+    with _LOCAL_CHROMA_INIT_LOCK:
+        return chromadb.PersistentClient(path=settings.chroma_persist_dir)
 
 
-def get_collection(client: chromadb.ClientAPI, name: str) -> Collection:
+def get_vector_client(settings: Settings) -> chromadb.ClientAPI | PgVectorClient:
+    if settings.vector_db_backend == "pgvector":
+        return pgvector_client(settings.vector_database_url or settings.database_url)
+    return get_chroma_client(settings)
+
+
+def get_collection(client: chromadb.ClientAPI | PgVectorClient, name: str) -> Collection | PgVectorCollection:
     # Không truyền embedding_function — embedding luôn tính thủ công qua
     # src/ingestion/embeddings.py rồi truyền trực tiếp vào add/upsert/query, để
     # Chroma không phụ thuộc phải hiểu đúng response shape của FPT.AI Marketplace.
@@ -61,6 +76,8 @@ def get_collection(client: chromadb.ClientAPI, name: str) -> Collection:
     from src.config import get_settings
 
     name = name + get_settings().chroma_collection_suffix
+    if isinstance(client, PgVectorClient):
+        return client.get_collection(name)
     return client.get_or_create_collection(name=name, metadata={"hnsw:space": "cosine"})
 
 
@@ -91,13 +108,13 @@ def safe_delete_collection(
 
     client.delete_collection(collection_name)
 
-def delete_by_source_stem(collection: Collection, source_stem: str, tenant_id: str) -> None:
+def delete_by_source_stem(collection: Collection | PgVectorCollection, source_stem: str, tenant_id: str) -> None:
     """Delete one document only inside an explicitly authenticated tenant."""
     tenant = validate_tenant_id(tenant_id)
     collection.delete(where={"$and": [{"source_stem": source_stem}, {"tenant": tenant}]})
 
 
-def disable_retrieval_by_source_stem(collection: Collection, source_stem: str, tenant_id: str) -> int:
+def disable_retrieval_by_source_stem(collection: Collection | PgVectorCollection, source_stem: str, tenant_id: str) -> int:
     """Lưu trữ chunk cũ bằng cách đánh dấu retrieval_enabled=False thay vì xóa.
     Giúp AI không dùng chunk cũ khi trả lời nhưng vẫn giữ lại lịch sử vector.
     Trả về số chunk đã được disable."""
@@ -134,7 +151,7 @@ def disable_retrieval_by_source_stem(collection: Collection, source_stem: str, t
     return len(ids)
 
 
-def upsert_chunks(collection: Collection, chunks: list[Chunk], embeddings: list[list[float]]) -> None:
+def upsert_chunks(collection: Collection | PgVectorCollection, chunks: list[Chunk], embeddings: list[list[float]]) -> None:
     if len(chunks) != len(embeddings):
         raise ValueError(f"chunks ({len(chunks)}) và embeddings ({len(embeddings)}) không khớp số lượng")
     collection.upsert(

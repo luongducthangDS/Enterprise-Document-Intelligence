@@ -5,7 +5,6 @@ import re
 
 from src.domains import register_domain
 
-
 _PRODUCT_PATTERN = re.compile(
     r"\b(?:checkout redesign|recommendation system|notification center|dark mode"
     r"|subscription upgrade|search improvements|product roadmap|product backlog"

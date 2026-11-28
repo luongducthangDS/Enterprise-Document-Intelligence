@@ -5,8 +5,8 @@ Bảo đảm tính tất định (deterministic), định dạng Pydantic chuẩ
 """
 from __future__ import annotations
 
-import re
 from typing import Any
+
 from pydantic import BaseModel, Field
 
 from src.knowledge.repository import compute_sha256, normalize_canonical_text
@@ -39,7 +39,7 @@ class ExtractedKnowledgeItem(BaseModel):
     structured_payload: dict[str, Any] = Field(default_factory=dict)
     confidence: float = 1.0
     evidence: ExtractedEvidence
-    
+
     # Quan hệ liên kết nếu tài liệu chỉ định sửa đổi / tham chiếu
     modifies_document_code: str | None = None
     relation_explanation: str = ""
@@ -50,25 +50,25 @@ def find_quote_span(full_text: str, quote: str) -> tuple[int, int]:
     pos = full_text.find(quote)
     if pos >= 0:
         return pos, pos + len(quote)
-    
+
     # Fallback to normalized search
     norm_full = full_text.replace("\r\n", "\n")
     norm_q = quote.replace("\r\n", "\n")
     pos_norm = norm_full.find(norm_q)
     if pos_norm >= 0:
         return pos_norm, pos_norm + len(norm_q)
-        
+
     return 0, len(quote)
 
 
 def extract_knowledge_from_travel_policy(raw_content: str, source_file: str = "12_quy-che-cong-tac-phi.md") -> list[ExtractedKnowledgeItem]:
     """Trích xuất quy định công tác phí từ Quy chế 12 (12_quy-che-cong-tac-phi.md)."""
     items = []
-    
+
     # 1. Định mức khách sạn cấp Nhân viên (800.000 VNĐ)
     quote_staff_hotel = "- Cấp Nhân viên: tối đa 800.000 VNĐ/phòng/đêm (khuyến khích 2 nhân viên cùng giới ở chung 1 phòng)."
     start_c, end_c = find_quote_span(raw_content, quote_staff_hotel)
-    
+
     item_hotel_staff = ExtractedKnowledgeItem(
         item_type="POLICY_RULE",
         subject="hotel_allowance",
@@ -107,11 +107,11 @@ def extract_knowledge_from_travel_policy(raw_content: str, source_file: str = "1
 def extract_knowledge_from_mgt_dec_04(raw_content: str, source_file: str = "mgt_dec_04_han-muc-chi-tieu-tai-chinh-q3.md") -> list[ExtractedKnowledgeItem]:
     """Trích xuất quyết định điều chỉnh định mức từ Quyết định MGT-DEC-04."""
     items = []
-    
+
     # 1. Nâng hạn mức khách sạn tại HN / HCM lên 1.200.000 VNĐ
     quote_hcm_hn = "- Cấp Nhân viên / Chuyên viên: Nâng từ `800.000 VNĐ/đêm` lên **1.200.000 VNĐ/đêm** (do biến động giá cả thị trường khách sạn)."
     start_c, end_c = find_quote_span(raw_content, quote_hcm_hn)
-    
+
     item_mgt_hotel_hcm_hn = ExtractedKnowledgeItem(
         item_type="DECISION",
         subject="hotel_allowance",
@@ -147,7 +147,7 @@ def extract_knowledge_from_mgt_dec_04(raw_content: str, source_file: str = "mgt_
         relation_explanation="Quyết định MGT-DEC-2026-04 sửa đổi định mức khách sạn tại Hà Nội và TP.HCM của Quy chế Công tác phí 12_quy-che-cong-tac-phi.md.",
     )
     items.append(item_mgt_hotel_hcm_hn)
-    
+
     # 2. Hạn mức tại các tỉnh/thành khác (900.000 VNĐ)
     quote_other = "- Cấp Nhân viên: **900.000 VNĐ/đêm**."
     start_c_other, end_c_other = find_quote_span(raw_content, quote_other)
@@ -185,12 +185,13 @@ def extract_knowledge_from_mgt_dec_04(raw_content: str, source_file: str = "mgt_
         relation_explanation="Quyết định MGT-DEC-2026-04 sửa đổi định mức khách sạn tại các tỉnh khác của Quy chế Công tác phí 12_quy-che-cong-tac-phi.md.",
     )
     items.append(item_mgt_other)
-    
+
     return items
 
 
 import json
 import logging
+
 from src.config import get_settings
 from src.services.fpt_client import chat_completion
 
@@ -269,7 +270,7 @@ def extract_document_knowledge_via_llm(
         settings = get_settings()
 
     user_prompt = f"TÀI LIỆU CẦN TRÍCH XUẤT (Mã tài liệu: {source_file}):\n\n{raw_content}"
-    
+
     try:
         from src.agents.llm import resolve_llm_endpoint
 

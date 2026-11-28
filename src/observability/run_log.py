@@ -69,13 +69,23 @@ def llm_usage(calls: list[dict]) -> dict:
         "completion_tokens": sum(m["completion_tokens"] for m in by_model.values()),
         "retries": sum(m["retries"] for m in by_model.values()),
         "by_model": by_model,
+        # Các version system prompt xuất hiện trong request — so theo thời gian
+        # để biết một thay đổi prompt có trùng với lúc metric tụt không.
+        "prompt_versions": sorted({c["prompt_hash"] for c in calls if c.get("kind") == "chat" and c.get("prompt_hash")}),
         # Chỉ tính phần có giá; unpriced_tokens > 0 nghĩa là cost_usd là cận dưới.
         "cost_usd": round(cost, 6),
         "unpriced_tokens": unpriced,
     }
 
 
-def build_record(state: dict, calls: list[dict], latency_ms: int, status: str | None, reason_code: str | None) -> dict:
+def build_record(
+    state: dict,
+    calls: list[dict],
+    latency_ms: int,
+    status: str | None,
+    reason_code: str | None,
+    trace_id: str | None = None,
+) -> dict:
     settings = get_settings()
     content = settings.run_log_content
     steps = []
@@ -112,6 +122,10 @@ def build_record(state: dict, calls: list[dict], latency_ms: int, status: str | 
     if content:
         record["input"] = redact_pii(state.get("query") or "")[0]
         record["output"] = redact_pii(state.get("response") or "")[0]
+    if trace_id:
+        # Nối dòng log với trace OTel: log giữ "cái gì", trace giữ "mất bao lâu
+        # ở đâu". Chỉ có khi OTEL_ENABLED=true.
+        record["trace_id"] = trace_id
     return record
 
 

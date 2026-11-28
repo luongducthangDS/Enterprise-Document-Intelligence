@@ -234,12 +234,14 @@ def confidence_node(state: AgentState) -> dict:
         score = domain.adjust_confidence(score, chunks, answerable)
 
     result: dict = {"confidence_score": round(score, 3)}
-    if score < settings.low_confidence_threshold:
+    awaiting_verification = state.get("retrieval_verification_required") and answerable
+    if score < settings.low_confidence_threshold and not awaiting_verification:
         result["escalate"] = True
         result["escalate_reason"] = "low_confidence"
 
     conf_ms = round((time.perf_counter() - t_conf_start) * 1000, 2)
-    path_str = "FAST_PATH (Bypassing Hallucination Check)" if (answerable and score >= settings.low_confidence_threshold) else "GUARDED_PATH (Requires Verification/Escalation)"
+    fast_path = answerable and not awaiting_verification and score >= settings.low_confidence_threshold
+    path_str = "FAST_PATH (Bypassing Hallucination Check)" if fast_path else "GUARDED_PATH (Requires Verification/Escalation)"
     print(f"[TIMING] [confidence] {conf_ms}ms | score={round(score, 3)} (threshold: {settings.low_confidence_threshold}) -> {path_str}")
 
     return result

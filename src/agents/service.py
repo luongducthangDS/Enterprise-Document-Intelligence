@@ -20,7 +20,7 @@ from src.agents.guardrails import redact_pii
 from src.agents.state import AgentState
 from src.config import get_settings
 from src.models.schemas import AgentAnswer, BoundaryDecisionDTO, Citation, TicketDraft
-from src.observability import llm_trace, run_log
+from src.observability import llm_trace, run_log, tracing
 
 _RETRIEVE_TOOL_NAME = "hr_policy_search"
 # ~15 từ/chunk (tiếng Việt trung bình 4-6 ký tự/từ) -> chunk vừa đủ nhỏ để tạo
@@ -244,6 +244,8 @@ async def astream_answer(
     profiling = get_settings().profile_latency
     capture_cm = llm_trace.capture()  # luôn bật: run log cần token/latency; chi phí chỉ là append list
     network_calls: list[dict] = capture_cm.__enter__() if capture_cm is not None else []
+    trace_cm = tracing.agent_span(query, get_settings().agent_mode, state.get("request_id"))
+    root = trace_cm.__enter__()
     try:
         has_history = bool(state.get("history"))
         yield {
@@ -294,13 +296,17 @@ async def astream_answer(
                 elif node_name == "escalate_ticket":
                     yield {"type": "status", "value": "Đang chuẩn bị chuyển yêu cầu hỗ trợ..."}
     except Exception as e:  # noqa: BLE001 — báo lỗi qua event thay vì làm rơi kết nối SSE trần trụi
-        record = run_log.build_record(state, network_calls, round((time.perf_counter() - started_at) * 1000), "ERROR", type(e).__name__)
+        root.error(e)
+        record = run_log.build_record(
+            state, network_calls, round((time.perf_counter() - started_at) * 1000), "ERROR", type(e).__name__, root.trace_id
+        )
         run_log.write({**record, "error": f"{type(e).__name__}: {e}"[:500]})
         yield {"type": "error", "message": f"{type(e).__name__}: {e}"}
         return
     finally:
         if capture_cm is not None:
             capture_cm.__exit__(None, None, None)
+        trace_cm.__exit__(None, None, None)
 
     if config is not None:
         # Resume/replay chỉ stream phần còn lại (hoặc không gì): lấy state đầy đủ từ checkpoint.
@@ -311,7 +317,14 @@ async def astream_answer(
     runtime_state, reason_code = _derive_runtime_state(state)
     print(f"[TIMING] [TOTAL PIPELINE] {total_ms}ms ({round(total_ms/1000, 2)}s) | status={runtime_state} | intent={state.get('intent')}")
     _log_audit(state, stage_timings_ms, network_calls if profiling else None)
-    run_log.write({**run_log.build_record({**state, "response": safe_response}, network_calls, total_ms, runtime_state, reason_code), "run_kind": run_kind})
+    run_log.write(
+        {
+            **run_log.build_record(
+                {**state, "response": safe_response}, network_calls, total_ms, runtime_state, reason_code, root.trace_id
+            ),
+            "run_kind": run_kind,
+        }
+    )
 
     safe_citations = sanitize_citations(state.get("citations", []))
     ticket_draft = _build_ticket_draft(state)
@@ -384,6 +397,8 @@ async def answer(
     capture_cm = llm_trace.capture()  # luôn bật: run log cần token/latency; chi phí chỉ là append list
     network_calls: list[dict] = capture_cm.__enter__() if capture_cm is not None else []
     initial = _initial_state(query, history, identity)
+    trace_cm = tracing.agent_span(query, get_settings().agent_mode, initial.get("request_id"))
+    root = trace_cm.__enter__()
     run_kind = "fresh"
     try:
         if memory := await checkpoint.load_memory(initial):
@@ -391,18 +406,29 @@ async def answer(
         runner, run_input, config, run_kind = await checkpoint.prepare(initial, agent)
         state: AgentState = await runner.ainvoke(run_input, **({"config": config} if config else {}))
     except Exception as e:
-        record = run_log.build_record(initial, network_calls, round((time.perf_counter() - started_at) * 1000), "ERROR", type(e).__name__)
+        root.error(e)
+        record = run_log.build_record(
+            initial, network_calls, round((time.perf_counter() - started_at) * 1000), "ERROR", type(e).__name__, root.trace_id
+        )
         run_log.write({**record, "error": f"{type(e).__name__}: {e}"[:500]})
         raise
     finally:
         if capture_cm is not None:
             capture_cm.__exit__(None, None, None)
+        trace_cm.__exit__(None, None, None)
     safe_response = _sanitize_response(state)
     total_ms = round((time.perf_counter() - started_at) * 1000)
     runtime_state, reason_code = _derive_runtime_state(state)
     print(f"[TIMING] [TOTAL PIPELINE] {total_ms}ms ({round(total_ms/1000, 2)}s) | status={runtime_state} | intent={state.get('intent')}")
     _log_audit(state, {"total": total_ms} if profiling else None, network_calls if profiling else None)
-    run_log.write({**run_log.build_record({**state, "response": safe_response}, network_calls, total_ms, runtime_state, reason_code), "run_kind": run_kind})
+    run_log.write(
+        {
+            **run_log.build_record(
+                {**state, "response": safe_response}, network_calls, total_ms, runtime_state, reason_code, root.trace_id
+            ),
+            "run_kind": run_kind,
+        }
+    )
     # Safety: quick_prompts chỉ được phép non-empty khi intent=capability_discovery
     _quick_prompts = state.get("quick_prompts", [])
     if _quick_prompts and state.get("intent") != "capability_discovery":

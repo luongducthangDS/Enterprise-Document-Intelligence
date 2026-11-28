@@ -114,14 +114,15 @@ def _segment_by_structure(text: str) -> list[TextChunk]:
         if b.kind == "chapter":
             chapter = b.title
         article = b.title if b.kind in ("article", "policy_section") else None
+        start = 0 if i == 0 else b.offset
         end = boundaries[i + 1].offset if i + 1 < len(boundaries) else len(text)
         segments.append(
             TextChunk(
-                text=text[b.offset:end].strip(),
+                text=text[start:end].strip(),
                 heading_path=heading_path,
                 chapter=chapter if b.kind != "chapter" else None,
                 article=article,
-                start=b.offset,
+                start=start,
                 end=end,
             )
         )
@@ -223,6 +224,27 @@ def _split_by_sentence_with_offsets(text: str, start: int, target: int) -> list[
     return [p for p in pieces if p[0]] or [(text, start, start + len(text))]
 
 
+def _split_at_word_boundary(text: str, start: int, max_chars: int) -> list[tuple[str, int, int]]:
+    """Enforce the length cap for a sentence with no usable punctuation."""
+    pieces = []
+    cursor = 0
+    while cursor < len(text):
+        end = min(cursor + max_chars, len(text))
+        if end < len(text) and not (text[end].isspace() or text[end - 1].isspace()):
+            boundary = end - 1
+            while boundary > cursor and not text[boundary].isspace():
+                boundary -= 1
+            if boundary > cursor:
+                end = boundary
+        content = text[cursor:end].strip()
+        if content:
+            pieces.append((content, start + cursor, start + end))
+        cursor = end
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+    return pieces
+
+
 def _split_by_paragraph_with_offsets(
     text: str, base_offset: int, target: int, max_chars: int
 ) -> list[tuple[str, int, int]]:
@@ -255,16 +277,29 @@ def _split_by_paragraph_with_offsets(
         else:
             group_end = p_end
     flush()
-    return pieces
+
+    bounded = []
+    for piece_text, p_start, p_end in pieces:
+        if len(piece_text) <= max_chars:
+            bounded.append((piece_text, p_start, p_end))
+        else:
+            original = text[p_start - base_offset:p_end - base_offset]
+            bounded.extend(_split_at_word_boundary(original, p_start, max_chars))
+    return bounded
 
 
-def _force_split_oversized(segments: list[TextChunk], target: int, max_chars: int) -> list[TextChunk]:
+def _force_split_oversized(
+    segments: list[TextChunk], source: str, target: int, max_chars: int
+) -> list[TextChunk]:
     out: list[TextChunk] = []
     for seg in segments:
         if len(seg.text) <= max_chars:
             out.append(seg)
             continue
-        pieces = _split_by_paragraph_with_offsets(seg.text, seg.start, target, max_chars)
+        original = source[seg.start:seg.end]
+        stripped = original.lstrip()
+        start = seg.start + len(original) - len(stripped)
+        pieces = _split_by_paragraph_with_offsets(stripped.rstrip(), start, target, max_chars)
         for idx, (piece_text, p_start, p_end) in enumerate(pieces):
             out.append(
                 TextChunk(
@@ -311,15 +346,19 @@ def _fallback_chunk(text: str, target: int, max_chars: int, min_chars: int = 200
     if len(pieces) >= 2 and len(pieces[0][0]) < min_chars:
         first_text, first_start, _ = pieces[0]
         second_text, _, second_end = pieces[1]
-        pieces = [(first_text + "\n\n" + second_text, first_start, second_end)] + pieces[2:]
+        merged = first_text + "\n\n" + second_text
+        if len(merged) <= max_chars:
+            pieces = [(merged, first_start, second_end)] + pieces[2:]
 
     overlap_chars = int(target * overlap_ratio)
     chunks: list[TextChunk] = []
-    prev_tail = ""
+    previous = ""
     for idx, (piece_text, start, end) in enumerate(pieces):
-        merged_text = f"{prev_tail}\n\n{piece_text}".strip() if prev_tail else piece_text
+        overlap_budget = min(overlap_chars, max_chars - len(piece_text) - 2)
+        tail = _word_boundary_tail(previous, overlap_budget)
+        merged_text = f"{tail}\n\n{piece_text}".strip() if tail else piece_text
         chunks.append(TextChunk(text=merged_text, heading_path="", chapter=None, article=None, start=start, end=end, part_index=idx))
-        prev_tail = _word_boundary_tail(piece_text, overlap_chars)
+        previous = piece_text
     return chunks
 
 
@@ -332,10 +371,12 @@ def chunk_text(
     """Chunking hybrid: ưu tiên tách theo cấu trúc văn bản (Chương/Mục/Điều hoặc
     heading đánh số kiểu chính sách công ty); nếu tài liệu không đủ cấu trúc (ít
     hơn 2 đoạn tách được), fallback sang chunking cố định theo đoạn văn có overlap."""
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
     segments = _segment_by_structure(text)
     if len(segments) < 2:
         return _fallback_chunk(text, target_chars, max_chars, min_chars)
 
     segments = _merge_undersized(segments, min_chars)
-    segments = _force_split_oversized(segments, target_chars, max_chars)
+    segments = _force_split_oversized(segments, text, target_chars, max_chars)
     return [s for s in segments if s.text.strip()]

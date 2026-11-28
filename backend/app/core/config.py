@@ -77,7 +77,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def use_demo_agent(self) -> "Settings":
-        if self.demo_mode and self.app_env == "production":
+        if self.demo_mode and self.app_env == "production" and "ai_agent_service_url" not in self.model_fields_set:
             self.ai_agent_service_url = DEMO_AGENT_SERVICE_URL
         return self
 

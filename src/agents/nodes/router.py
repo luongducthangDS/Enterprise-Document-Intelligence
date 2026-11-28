@@ -2,7 +2,7 @@ import json
 import re
 import time
 
-from src.agents.llm import acall_llm, thinking_arg
+from src.agents.llm import acall_llm, structured_format, thinking_arg
 from src.agents.nodes.escalation import (
     _mentions_competitor_company,
     _requires_personal_data,
@@ -12,6 +12,52 @@ from src.agents.state import AgentState, Intent
 from src.domains import get_conversation_domain
 
 _INTENT_PATTERN = re.compile(r"greeting|hr_question|ambiguous|out_of_scope_or_personal|pure_statutory")
+
+# Match the whole question: a named subject (a course, a product, etc.) changes its meaning.
+_MILESTONE = r"(?:(?:den|sau|vao|o|tai) )?(?:moc )?(?:(?:ngay|tuan|thang) (?:thu )?\d+|\d+ (?:ngay|tuan|thang))"
+_REVIEW = r"(?:(?:co|can|phai|duoc) )*(?:(?:buoi|dot|ky|lan) )?(?:danh gia|nhan xet)(?: (?:gi|nao))?"
+_UNSPECIFIED_REVIEW = re.compile(
+    rf"(?:{_MILESTONE} (?:thi )?{_REVIEW}|{_REVIEW} (?:lai )?{_MILESTONE})(?: (?:hay )?khong)?(?: a)?"
+)
+_DIRECT_LEGAL_LOOKUP = re.compile(
+    r"\b(?:theo (?:phap )?luat|phap luat quy dinh|luat lao dong|bo luat|blld|nghi dinh|thong tu|dieu \d+|"
+    r"luat (?:bhxh|bao hiem xa hoi)|xu phat|khoi kien|toa an|co quan nha nuoc|"
+    r"co quan (?:bhxh|bao hiem xa hoi))\b"
+)
+_EMPLOYEE_POLICY = re.compile(
+    r"\b(?:"
+    r"(?:lam them gio|tang ca|overtime|ot).{0,40}(?:ngay le|luong|toi da|bao nhieu)"
+    r"|(?:nghi viec|thoi viec).{0,55}(?:bao truoc|ban giao|bao cho quan ly)"
+    r"|(?:sap sinh|du kien sinh|thai san).{0,45}(?:bao cong ty|thong bao cho quan ly|thong bao cho nhan su)"
+    r"|tuan dau(?: tien)?.{0,48}(?:khoa hoc|dao tao).{0,30}(?:bat buoc|phai hoan thanh)"
+    r"|ket qua danh gia.{0,35}(?:khieu nai|phan hoi)|(?:khieu nai|phan hoi).{0,25}ket qua danh gia"
+    r"|(?:lam hong|hu hong).{0,50}(?:tai san|dung cu|thiet bi) cua cong ty.{0,120}boi thuong"
+    r")\b"
+)
+
+_SOCIAL_INSURANCE_ENROLLMENT = re.compile(r"\b(?:dong|tham gia) (?:bhxh|bao hiem xa hoi)\b")
+_EMPLOYEE_INSURANCE_CONTEXT = re.compile(
+    r"\b(?:hop dong lao dong|hdld|(?:lam viec|lam) (?:part[ -]time|ban thoi gian|khong tron thoi gian)|"
+    r"nguoi (?:lao dong )?nuoc ngoai lam viec)\b"
+)
+
+# Schema gửi kèm `response_format` khi provider hỗ trợ: model bị ràng buộc đúng
+# 3 khóa và đúng tập intent, thay vì "dặn trong prompt rồi parse JSON bằng tay".
+# `clarifying_question` là string (rỗng khi không cần) chứ không phải null —
+# JSON Schema strict của OpenAI không nhận union string|null trong mọi bản.
+_ROUTE_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "condensed_query": {"type": "string"},
+        "intent": {
+            "type": "string",
+            "enum": ["greeting", "hr_question", "ambiguous", "pure_statutory", "out_of_scope_or_personal"],
+        },
+        "clarifying_question": {"type": "string"},
+    },
+    "required": ["condensed_query", "intent", "clarifying_question"],
+    "additionalProperties": False,
+}
 _EXPLICIT_HYBRID_PATTERN = re.compile(r"\b(?:hybrid|wfh)\b|làm việc từ xa", re.IGNORECASE)
 _EXPLICIT_PRODUCT_KNOWLEDGE_PATTERN = re.compile(
     r"\b(?:checkout redesign|recommendation system|notification center|dark mode|"
@@ -93,6 +139,10 @@ _BUSINESS_SIGNAL_TERMS: frozenset[str] = frozenset({
     "boi thuong", "xac nhan cong tac", "xac nhan thu nhap", "dong phuc", "the nhan vien",
     "kham suc khoe dinh ky", "kham suc khoe", "phuc loi", "tro cap", "danh gia hieu suat",
     "xep loai nhan su", "nang luc",
+    # Cách nhân viên hỏi về tuyển dụng, nhận việc, nghỉ và kỳ đánh giá.
+    "tuyen them", "nguoi buddy", "nhan viec", "dao tao hoi nhap",
+    "ngay dau di lam", "ngay dau tien di lam", "bao nghi",
+    "danh gia hang nam", "danh gia cuoi nam",
     # Accounting & Finance — chi tiêu, hạn mức, mua sắm, duyệt chi, hóa đơn, chứng từ
     "hoa don", "chung tu", "quyet toan", "ke khai thue", "khau tru thue",
     "thu nhap tinh thue", "thu nhap mien thue", "bao cao tai chinh", "cong no",
@@ -337,7 +387,7 @@ Nhiệm vụ:
 2. Phân loại ý định (Intent): Phân loại câu hỏi vào ĐÚNG 1 trong 5 nhóm sau:
    - "greeting": Chào hỏi, cảm ơn, tạm biệt, xã giao (vd "chào bạn", "cảm ơn nhé").
    - "hr_question": Câu hỏi chính sách, quy chế, quy trình nội bộ ({internal_names}), hoặc câu hỏi tra cứu tài liệu/chứng từ/hóa đơn/quyết định cụ thể của công ty đã rõ ràng hoặc đã được bổ sung ngữ cảnh từ lịch sử, có thể trả lời bằng tài liệu chung (vd "Thời gian thử việc tối đa là bao lâu?", "Checkout Redesign release khi nào?", "Giấy tờ BBGN-01/2026 có đúng quy trình không?").
-   - "ambiguous": Câu hỏi thiếu thông tin cụ thể hoặc đa nghĩa mà <HISTORY> không giải quyết được, cần hỏi lại để làm rõ (vd "Tôi còn bao nhiêu ngày phép?", "Bao giờ thì thưởng về?"). Kèm theo `clarifying_question` là 1 câu hỏi làm rõ ngắn gọn, lịch sự.
+   - "ambiguous": Câu hỏi thiếu thông tin cụ thể hoặc đa nghĩa mà <HISTORY> không giải quyết được, cần hỏi lại để làm rõ (vd "Tôi còn bao nhiêu ngày phép?", "Bao giờ thì thưởng về?"). Nếu người hỏi đã tự đưa dữ kiện và chỉ hỏi chính sách xử lý, chọn "hr_question". Kèm theo `clarifying_question` là 1 câu hỏi làm rõ ngắn gọn, lịch sự khi chọn "ambiguous".
    - "pure_statutory": Câu hỏi hỏi thẳng văn bản pháp luật/nghị định quốc gia hoặc thủ tục với cơ quan nhà nước, không hỏi chính sách công ty áp dụng ra sao (vd "Điều 112 Bộ luật Lao động quy định nghỉ lễ thế nào?").
    - "out_of_scope_or_personal": Tra cứu dữ liệu cá nhân thực tế (đơn của tôi đã duyệt chưa, số dư lương tháng này...) hoặc hỏi về công ty khác không phải {internal_names}, hoặc ngoài phạm vi công việc.
 
@@ -345,7 +395,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON (KHÔNG KÈM TEXT NÀO KHÁC):
 {{
   "condensed_query": "câu hỏi độc lập mang đủ ngữ cảnh",
   "intent": "greeting" | "hr_question" | "ambiguous" | "pure_statutory" | "out_of_scope_or_personal",
-  "clarifying_question": "câu hỏi làm rõ ngắn gọn nếu intent=ambiguous, ngược lại để null"
+  "clarifying_question": "câu hỏi làm rõ ngắn gọn nếu intent=ambiguous, ngược lại để chuỗi rỗng"
 }}"""
 
 
@@ -423,9 +473,35 @@ async def condense_and_route_node(state: AgentState) -> dict:
                 "guardrail_injection_detected": bool(injection_hits),
             }
 
+    normalized = _strip_diacritics(query).lower()
+    if (
+        not history
+        and not injection_hits
+        and (not domain or domain.domain_name == "hr")
+        and not _requires_personal_data(query)
+        and not _DIRECT_LEGAL_LOOKUP.search(normalized)
+        and (
+            _EMPLOYEE_POLICY.search(normalized)
+            or (_SOCIAL_INSURANCE_ENROLLMENT.search(normalized) and _EMPLOYEE_INSURANCE_CONTEXT.search(normalized))
+        )
+    ):
+        return {
+            "condensed_query": query,
+            "intent": "hr_question",
+            "guardrail_injection_detected": bool(state.get("guardrail_injection_detected")),
+        }
+
     # Whitelist Guard: kiểm tra tín hiệu nghiệp vụ (HR / Accounting / Product)
     # _has_signal đã được tính ở Priority Gate trên, tái dùng không tính lại.
     if not _has_signal:
+        words = " ".join(re.findall(r"\w+", _strip_diacritics(query).lower()))
+        if _UNSPECIFIED_REVIEW.fullmatch(words):
+            return {
+                "condensed_query": query,
+                "intent": "ambiguous",
+                "clarifying_question": "Bạn đang hỏi về đánh giá trong thời gian thử việc hay một kỳ đánh giá khác?",
+                "guardrail_injection_detected": bool(injection_hits) or state.get("guardrail_injection_detected", False),
+            }
         _shadow = settings.whitelist_guard_shadow
         print(
             "[whitelist_guard] "
@@ -489,6 +565,7 @@ async def condense_and_route_node(state: AgentState) -> dict:
         temperature=0.0,
         model=model,
         enable_thinking=thinking_arg(settings.thinking_router),
+        response_format=structured_format("condense_route", _ROUTE_RESPONSE_SCHEMA),
     )
     llm_ms = round((time.perf_counter() - t_start) * 1000)
 
@@ -510,7 +587,7 @@ async def condense_and_route_node(state: AgentState) -> dict:
         if isinstance(data, dict):
             condensed_query = str(data.get("condensed_query") or query).strip()
             intent_str = str(data.get("intent") or "").strip().lower()
-            clarifying_q = data.get("clarifying_question")
+            clarifying_q = data.get("clarifying_question") or None
     except Exception:
         match = _INTENT_PATTERN.search(raw.strip().lower())
         intent_str = match.group(0) if match else "hr_question"
@@ -521,6 +598,14 @@ async def condense_and_route_node(state: AgentState) -> dict:
         intent: Intent = match.group(0) if match else "hr_question"  # type: ignore[assignment]
     else:
         intent: Intent = intent_str  # type: ignore[assignment]
+
+    if intent == "pure_statutory":
+        own_departure = re.search(r"\b(?:em|toi|minh) (?:dang |sap |dinh |muon |xin )+(?:nghi viec|thoi viec)\b", normalized)
+        workplace = re.search(r"\b(?:cong ty|quan ly|ban giao|phong nhan su)\b", normalized)
+        legal_lookup = re.search(r"\b(?:luat|blld|nghi dinh|thong tu|dieu \d+|xu phat|khoi kien|toa an|co quan nha nuoc)\b", normalized)
+        if own_departure and workplace and not legal_lookup:
+            intent = "hr_question"
+            condensed_query = f"Quy trình nghỉ việc nội bộ: {condensed_query}"
 
     result: dict = {
         "condensed_query": condensed_query or query,

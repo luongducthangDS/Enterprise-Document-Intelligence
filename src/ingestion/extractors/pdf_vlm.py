@@ -3,7 +3,6 @@ import re
 
 import pymupdf
 
-from src.config import get_settings
 from src.services.fpt_client import extract_page_markdown as _fpt_extract_page_markdown
 
 VLM_MODEL = "Qwen2.5-VL-7B-Instruct"

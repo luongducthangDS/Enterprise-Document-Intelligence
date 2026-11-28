@@ -21,15 +21,16 @@ from src.agents.state import AgentState, RetrievedChunk
 from src.config import get_settings
 from src.ingestion.indexer import collection_name_for_department
 from src.security import UserContext, get_authorization_engine
+from src.security.tenant_resolver import resolve_tenant_collection, validate_tenant_id
 
 NOT_AVAILABLE = "Không tìm thấy tài liệu này, hoặc người dùng không có quyền xem."
 _MAX_DOC_CHARS = 12_000
 
 
-def _collections_for(user_context: UserContext) -> list[str | None]:
+def _collections_for(user_context: UserContext) -> list[str]:
     s = get_settings()
     return [
-        None,  # collection tenant (HR + tài liệu chung)
+        resolve_tenant_collection(user_context),
         collection_name_for_department("Product", s, user_context.tenant_id),
         collection_name_for_department("Accounting", s, user_context.tenant_id),
     ]
@@ -40,10 +41,11 @@ async def get_document(state: AgentState, source_file: str) -> list[RetrievedChu
     user_context = UserContext.from_state(state)
     allowed = set(await asyncio.to_thread(get_authorization_engine().get_authorized_source_files, user_context))
     today = int(datetime.now(UTC).strftime("%Y%m%d"))
+    where = {"$and": [{"source_file": source_file}, {"tenant": validate_tenant_id(user_context.tenant_id)}]}
 
     def _load() -> list[RetrievedChunk]:
         for name in dict.fromkeys(_collections_for(user_context)):
-            got = _collection(name).get(where={"source_file": source_file}, include=["documents", "metadatas"])
+            got = _collection(name).get(where=where, include=["documents", "metadatas"])
             rows = [
                 (i, d, m)
                 for i, d, m in zip(got["ids"], got["documents"], got["metadatas"])

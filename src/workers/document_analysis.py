@@ -17,8 +17,8 @@ from src.ingestion.extractors.documents import UnsupportedDocumentError, extract
 from src.ingestion.indexer import (
     collection_name_for_chunks,
     delete_by_source_stem,
-    get_chroma_client,
     get_collection,
+    get_vector_client,
     upsert_chunks,
 )
 from src.models.schemas import DocumentAnalysisJobRequest
@@ -121,7 +121,7 @@ def _analyse_and_index(
     production_name = collection_name_for_chunks(chunks, settings)
     staging_name = _staging_collection_name(production_name)
     print(f"[DOC-ANALYSIS] Indexing staging into Chroma collection: {staging_name}")
-    collection = get_collection(get_chroma_client(settings), staging_name)
+    collection = get_collection(get_vector_client(settings), staging_name)
     delete_by_source_stem(collection, staging_stem, tenant)
     batch_size = max(1, settings.embedding_batch_size)
     embedded = 0

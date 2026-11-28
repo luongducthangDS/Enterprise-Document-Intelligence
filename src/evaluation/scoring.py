@@ -13,6 +13,7 @@ container agent:
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from src.agents.llm import acall_llm
@@ -22,11 +23,34 @@ from src.evaluation.text import normalize_for_match
 JUDGE_SYSTEM = """Bạn là giám khảo chấm câu trả lời của chatbot HR nội bộ. So sánh CÂU TRẢ LỜI THỰC TẾ của agent với CÂU TRẢ LỜI MẪU — chỉ quan tâm nội dung/thông tin cốt lõi (số liệu, điều kiện, quy trình) có khớp không, KHÔNG cần giống hệt câu chữ (agent có thể diễn đạt khác, có thêm chi tiết phụ, hoặc trích dẫn nguồn). Trả lời ĐÚNG 1 từ: "CORRECT" nếu câu trả lời thực tế truyền tải đúng thông tin cốt lõi của câu trả lời mẫu, "INCORRECT" nếu thiếu/sai thông tin cốt lõi hoặc mâu thuẫn với câu trả lời mẫu."""
 
 
+def evaluation_agent_input(item: dict) -> dict:
+    """Danh tính nội bộ dành cho benchmark corpus NexaTech."""
+    return {
+        "query": item["question"],
+        "tenant_id": "nexatech",
+        "user_id": "eval_agent",
+        "department": "EXECUTIVE",
+        "user_role": "ADMIN",
+        "request_id": f"eval:{item['id']}",
+    }
+
+
+def effective_retrieval_k(settings: Settings) -> int:
+    return settings.rerank_top_k if settings.use_reranker else settings.retrieval_top_k
+
+
 def relevant_chunk_ids(item: dict, qrels: dict) -> set[str]:
     ids = set(qrels.get(item.get("id"), {}))
     if not ids and item.get("evidence_chunk_id"):
         ids = {item["evidence_chunk_id"]}
     return ids
+
+
+def missing_evidence_groups(item: dict, chunk_ids: set[str]) -> list[str]:
+    return [
+        group for group, alternatives in item.get("required_evidence_groups", {}).items()
+        if chunk_ids.isdisjoint(alternatives)
+    ]
 
 
 def context_found(item: dict, chunks: list[dict], qrels: dict) -> bool:
@@ -37,9 +61,13 @@ def context_found(item: dict, chunks: list[dict], qrels: dict) -> bool:
     (median ~2.000 ký tự) thường dài hơn `chunk_max_chars` nên so chuỗi đơn thuần
     báo MISS oan.
     """
+    chunk_ids = {chunk["chunk_id"] for chunk in chunks if chunk.get("chunk_id")}
+    if item.get("required_evidence_groups"):
+        return not missing_evidence_groups(item, chunk_ids)
+
     ids = relevant_chunk_ids(item, qrels)
     if ids:
-        return any(chunk.get("chunk_id") in ids for chunk in chunks)
+        return not ids.isdisjoint(chunk_ids)
 
     needle = normalize_for_match(item.get("ground_truth_context", ""))
     if not needle:
@@ -49,9 +77,9 @@ def context_found(item: dict, chunks: list[dict], qrels: dict) -> bool:
 
 def parse_verdict(text: str) -> bool:
     text = text.strip().upper()
-    if "INCORRECT" in text:
-        return False
-    return "CORRECT" in text
+    if text not in {"CORRECT", "INCORRECT"}:
+        raise ValueError("Judge did not return a supported verdict")
+    return text == "CORRECT"
 
 
 async def judge_answer(question: str, response: str, expected_answer: str, settings: Settings) -> bool:
@@ -61,7 +89,9 @@ async def judge_answer(question: str, response: str, expected_answer: str, setti
     # Judge PHẢI khác model với agent: cùng model vừa trả lời vừa tự chấm thì
     # điểm phản ánh độ nhất quán của model với chính nó (circular evaluation).
     verdict = await acall_llm(
-        JUDGE_SYSTEM,
+        JUDGE_SYSTEM + "\nKiểm riêng từng quyền lợi, điều kiện và thời hạn thiết yếu mà đáp án mẫu nêu. "
+        "Nếu thiếu hẳn một quyền lợi, hoặc dùng mốc của quy trình khác để trả lời, kết luận INCORRECT "
+        "dù những ý còn lại đúng. Chấp nhận cách diễn đạt và đơn vị tương đương.",
         user,
         temperature=0.0,
         model=settings.judge_model,
@@ -82,8 +112,77 @@ def citation_scores(item: dict, citations: list[dict], qrels: dict) -> tuple[boo
     ids = relevant_chunk_ids(item, qrels)
     if not ids or not citations:
         return has_citation, None
-    hits = sum(1 for c in citations if c.get("chunk_id") in ids)
-    return has_citation, hits / len(citations)
+    cited_ids = {chunk_id for c in citations for chunk_id in (c.get("cited_chunk_ids") or [c.get("chunk_id")])}
+    return has_citation, len(cited_ids & ids) / len(cited_ids)
+
+
+def missing_required_answer_facts(item: dict, response: str) -> list[str]:
+    """Check explicit facts in a benchmark answer before calling the judge."""
+    text = normalize_for_match(response)
+    return [
+        fact for fact, pattern in item.get("required_answer_facts", {}).items()
+        if not re.search(pattern, text)
+    ]
+
+
+def is_in_scope_refusal(result: dict) -> bool:
+    """Detect a missing answer before scoring an in-scope case."""
+    return (
+        result.get("state") in {"ABSTAIN", "OUT_OF_SCOPE"}
+        or result.get("intent") == "pure_statutory"
+        or result.get("needs_clarification") is True
+        or (result.get("response") or "").startswith("[OUT_OF_SCOPE]")
+    )
+
+
+async def score_in_scope(
+    item: dict, result: dict, qrels: dict, settings: Settings, *, skip_judge: bool = False
+) -> dict:
+    chunks = result.get("retrieved_chunks", [])
+    retrieval_k = effective_retrieval_k(settings)
+    has_citation, citation_correctness = citation_scores(item, result.get("citations", []), qrels)
+    scores = {
+        "context_found": context_found(item, chunks, qrels),
+        "context_found_at_k": context_found(item, chunks[:retrieval_k], qrels),
+        "has_citation": has_citation,
+        "citation_correctness": citation_correctness,
+        "answer_correct": None,
+    }
+    if item.get("required_evidence_groups"):
+        top_ids = {c["chunk_id"] for c in chunks[:retrieval_k] if c.get("chunk_id")}
+        scores["missing_evidence_groups_at_k"] = missing_evidence_groups(item, top_ids)
+    if not skip_judge:
+        response = result.get("response") or ""
+        if is_in_scope_refusal(result):
+            scores.update(answer_correct=False, refused_in_scope=True)
+            return scores
+        missing = missing_required_answer_facts(item, response)
+        if missing:
+            scores.update(answer_correct=False, missing_required_answer_facts=missing)
+            return scores
+        try:
+            scores["answer_correct"] = await judge_answer(
+                item["question"], response, item.get("expected_answer", ""), settings
+            )
+        except Exception as exc:  # Giữ kết quả retrieval khi judge lỗi.
+            scores["judge_error"] = f"{type(exc).__name__}: {exc}"
+    return scores
+
+
+def retrieval_diagnostics(result: dict) -> dict:
+    return {
+        "whitelist_blocked": result.get("whitelist_blocked", False),
+        "verifier_called": result.get("verifier_called"),
+        "access_denied_reason": result.get("access_denied_reason"),
+        "skip_retrieval": result.get("skip_retrieval", False),
+        "retrieval_verification_required": result.get("retrieval_verification_required", False),
+        "rerank_fallback_chunks": sum(
+            chunk.get("fallback_rank") is not None for chunk in result.get("retrieved_chunks", [])
+        ),
+        "search_tool_calls": sum(
+            step.get("tool") == "search_policies" for step in result.get("agent_steps") or []
+        ),
+    }
 
 
 def passed_for_type(item_type: str, result: dict[str, Any], *, context_ok: bool, answer_ok: bool) -> bool:
@@ -113,14 +212,19 @@ def _mean(values: list[float]) -> float | None:
 
 
 def aggregate_metrics(results: list[dict], retrieval_k: int) -> dict[str, Any]:
-    in_scope = [r for r in results if r["type"] == "in_scope" and not r.get("error")]
+    in_scope_cases = [r for r in results if r["type"] == "in_scope"]
+    in_scope = [r for r in in_scope_cases if not r.get("error")]
     latencies = [r["latency_ms"] for r in results if r.get("latency_ms") is not None]
     citation_rates = [r["citation_correctness"] for r in in_scope if r.get("citation_correctness") is not None]
+    judged = [r["answer_correct"] for r in in_scope if r.get("answer_correct") is not None]
 
     return {
         "retrieval_k": retrieval_k,
-        "recall_at_k": _mean([1.0 if r.get("context_found") else 0.0 for r in in_scope]),
-        "answer_correctness": _mean([1.0 if r.get("answer_correct") else 0.0 for r in in_scope]),
+        "retrieval_cases": len(in_scope_cases),
+        "retrieval_scored": len(in_scope),
+        # Tên trường lịch sử của hit rate, giữ tương thích với quality gate.
+        "recall_at_k": _mean([1.0 if r.get("context_found_at_k", r.get("context_found")) else 0.0 for r in in_scope]),
+        "answer_correctness": _mean(judged) if len(judged) == len(in_scope) else None,
         "citation_coverage": _mean([1.0 if r.get("has_citation") else 0.0 for r in in_scope]),
         "citation_correctness": _mean(citation_rates),
         "p50_latency_ms": round(percentile(latencies, 50), 1) if latencies else None,
@@ -140,6 +244,10 @@ def evaluate_quality_gate(metrics: dict[str, Any], settings: Settings) -> tuple[
         for name, value, threshold in checks
     ]
 
-    if any(d["passed"] is None for d in details):
+    coverage_incomplete = (
+        isinstance(metrics.get("retrieval_cases"), int)
+        and metrics.get("retrieval_scored") != metrics["retrieval_cases"]
+    )
+    if coverage_incomplete or any(d["passed"] is None for d in details):
         return "PENDING", details
     return ("PASSED" if all(d["passed"] for d in details) else "FAILED"), details

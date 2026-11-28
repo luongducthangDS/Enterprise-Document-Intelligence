@@ -12,6 +12,7 @@ import os
 import sys
 
 from mcp.server import MCPServer
+from mcp.types import ToolAnnotations
 
 os.environ.setdefault("AGENT_MODE", "react")
 
@@ -23,6 +24,17 @@ server = MCPServer(
 )
 
 
+def _annotations(name: str) -> ToolAnnotations:
+    """Cờ readOnly lấy từ `ToolSpec.writes` — cùng một nguồn sự thật với agent.
+
+    Client MCP dùng hint này để quyết định có hỏi người dùng trước khi chạy
+    tool hay không; hard-code riêng ở MCP sẽ lệch ngay lần đầu registry đổi.
+    openWorldHint=False: mọi tool chỉ đọc kho nội bộ đã qua ACL, không ra Internet.
+    """
+    spec = REGISTRY[name]
+    return ToolAnnotations(readOnlyHint=not spec.writes, openWorldHint=False)
+
+
 def _identity() -> dict:
     return {
         "tenant_id": os.environ.get("MCP_TENANT_ID", "nexatech"),
@@ -32,7 +44,7 @@ def _identity() -> dict:
     }
 
 
-@server.tool()
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 async def ask_documents(question: str) -> dict:
     """Hỏi về chính sách/quy trình nội bộ. Trả câu trả lời kèm nguồn trích dẫn;
     state=ABSTAIN nghĩa là tài liệu không đủ hoặc cần người phụ trách (xem ticket)."""
@@ -52,7 +64,7 @@ async def ask_documents(question: str) -> dict:
     }
 
 
-@server.tool(description=REGISTRY["search_policies"].description)
+@server.tool(description=REGISTRY["search_policies"].description, annotations=_annotations("search_policies"))
 async def search_policies(query: str) -> dict:
     """Cùng hợp đồng (schema, ACL) với tool agent dùng; client MCP tự lập luận trên đoạn trích."""
     QueryArgs(query=query)  # cùng schema agent dùng: query rỗng/quá dài bị từ chối trước khi chạm retrieval

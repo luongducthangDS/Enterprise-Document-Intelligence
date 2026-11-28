@@ -26,15 +26,15 @@ from src.ingestion.embeddings import embed_texts
 from src.ingestion.indexer import (
     collection_name_for_chunks,
     delete_by_source_stem,
-    get_chroma_client,
     get_collection,
+    get_vector_client,
     upsert_chunks,
 )
 from src.ingestion.metadata import Chunk
 from src.models.schemas import IndexRebuildJobRequest
+from src.security.tenant_resolver import validate_tenant_id
 from src.workers.ingestion import chunks_dir
 from src.workers.jobs import ProgressCallback
-from src.security.tenant_resolver import validate_tenant_id
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +115,7 @@ async def run_index_rebuild(
     replace = request.strategy in ("REPLACE", "FULL")
 
     progress("PREPARING", 5)
-    client = await asyncio.to_thread(get_chroma_client, settings)
+    client = await asyncio.to_thread(get_vector_client, settings)
     collections: dict[str, object] = {}
 
     documents: list[dict] = []

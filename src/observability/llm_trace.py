@@ -11,6 +11,7 @@ tốn bao nhiêu".
 
 from __future__ import annotations
 
+import hashlib
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -32,6 +33,18 @@ def capture():
 
 def is_active() -> bool:
     return _calls.get() is not None
+
+
+def fingerprint(text: str | None) -> str | None:
+    """Hash 12 ký tự của system prompt — version prompt để đối chiếu log.
+
+    Không log nguyên văn prompt (dài, chứa nội dung nội bộ); hash đủ để trả lời
+    "metric tụt từ hôm nào và prompt đổi từ khi nào" bằng cách so `prompt_version`
+    trong run log với commit của file prompt.
+    """
+    if not text:
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 def record(
@@ -78,6 +91,19 @@ def record(
     )
 
 
+def error_metadata(exc: BaseException) -> dict[str, Any]:
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", getattr(exc, "status_code", None))
+    body = (getattr(response, "text", "") or "").lower()
+    return {
+        "error_type": type(exc).__name__,
+        "http_status": status,
+        "quota_exhausted": status == 429 and any(
+            marker in body for marker in ("perday", "per day", "per_day", "requests per day", "daily quota")
+        ),
+    }
+
+
 class Timer:
     """Đo một lệnh gọi rồi ghi vào trace. Dùng như context manager."""
 
@@ -97,7 +123,9 @@ class Timer:
         self._t0 = time.perf_counter()
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, exc_type: Any, exc: BaseException | None, traceback: Any) -> None:
+        if exc is not None:
+            self.extra.update(error_metadata(exc))
         record(
             self.kind,
             self.model,

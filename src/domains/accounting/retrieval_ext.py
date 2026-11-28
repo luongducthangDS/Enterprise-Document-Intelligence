@@ -35,6 +35,18 @@ _ACCOUNTING_CATEGORY_PREFIX = (
     "fixed_assets_management",
     "invoices_and_tax",
 )
+_HR_POLICY_TOPIC = re.compile(
+    r"\b(?:chuyến công tác|đi công tác|công tác phí|quy trình nghỉ việc|nghỉ việc|thôi việc|"
+    r"chấm dứt hợp đồng lao động|bảo hiểm sức khỏe|bảo hiểm xã hội|bhstn|bhxh|thai sản|khóa đào tạo|"
+    r"khóa học|đào tạo nhân viên|đào tạo dài hạn|đào tạo chi phí cao|hợp đồng đào tạo|"
+    r"đào tạo.{0,60}\bcam kết|cam kết làm việc)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_ACCOUNTING_TOPIC = re.compile(
+    r"\b(?:tạm ứng|hoàn ứng|phòng kế toán|duyệt chi|mua sắm|hóa đơn (?:gtgt|điện tử)|"
+    r"phiếu (?:chi|thu)|thuế|vat|sop[- ]?tckt|13[/\-]q[đd][- ]?abc)\b",
+    re.IGNORECASE,
+)
 
 
 def _is_accounting_query(query: str, category: str | None = None) -> bool:
@@ -43,6 +55,9 @@ def _is_accounting_query(query: str, category: str | None = None) -> bool:
         cat_lower = category.lower()
         if any(cat_lower.startswith(p) for p in _ACCOUNTING_CATEGORY_PREFIX):
             return True
+    # Chi phí và thanh toán xuất hiện cả trong chính sách nhân sự.
+    if _HR_POLICY_TOPIC.search(query) and not _EXPLICIT_ACCOUNTING_TOPIC.search(query):
+        return False
     return bool(_ACCOUNTING_KEYWORD_PATTERN.search(query))
 
 
@@ -146,8 +161,8 @@ def _accounting_provenance_filter(settings, user_context) -> dict:
     """Registry corpus branch, below Chroma's 8-predicate quota."""
     from datetime import UTC, datetime
 
-    from src.ingestion.metadata import DEMO_ONLY_PROVENANCE
     from src.security import canonical_department, get_authorization_engine
+    from src.security.tenant_resolver import validate_tenant_id
 
     allowed_files = get_authorization_engine().get_authorized_source_files(user_context)
     if not allowed_files:
@@ -155,6 +170,7 @@ def _accounting_provenance_filter(settings, user_context) -> dict:
     query_date_ymd = int(datetime.now(UTC).strftime("%Y%m%d"))
     conditions = [
         {"source_file": {"$in": allowed_files}} if len(allowed_files) > 1 else {"source_file": allowed_files[0]},
+        {"tenant": validate_tenant_id(user_context.tenant_id)},
         {"publication_status": "active"},
         {"department": canonical_department(user_context.department)},
         {"artifact_state": "frozen"},
@@ -242,9 +258,9 @@ async def accounting_retrieval_node(state: dict) -> dict:
     from functools import partial
 
     from src.config import get_settings
-    from src.ingestion.indexer import collection_name_for_department, get_chroma_client, get_collection
+    from src.ingestion.indexer import collection_name_for_department
     from src.observability import llm_trace
-    from src.services.fpt_client import embed_batch, rerank
+    from src.services.fpt_client import embed_batch
 
     settings = get_settings()
     raw_query = state.get("rewritten_query") or state.get("condensed_query") or state.get("query", "")
@@ -289,12 +305,17 @@ async def accounting_retrieval_node(state: dict) -> dict:
     effective_top_k = _get_accounting_top_k(raw_query, settings.retrieval_top_k)
 
     # 1. Tính embedding câu hỏi
-    from src.agents.llm import resolve_embedding_endpoint
-    from src.agents.nodes.retrieval import _arerank
-
     from datetime import UTC, datetime
 
-    from src.agents.nodes.retrieval import _collection, _merge_query_results, _metadata_authorized, _metadata_lifecycle_allowed, detect_department_scope_denial
+    from src.agents.llm import resolve_embedding_endpoint
+    from src.agents.nodes.retrieval import (
+        _arerank,
+        _collection,
+        _merge_query_results,
+        _metadata_authorized,
+        _metadata_lifecycle_allowed,
+        detect_department_scope_denial,
+    )
     from src.security import UserContext, get_authorization_engine
 
     user_context = UserContext.from_state(state)
@@ -340,7 +361,7 @@ async def accounting_retrieval_node(state: dict) -> dict:
     t_search = time.perf_counter()
     ids, documents, metadatas, distances = [], [], [], []
     if embedding:
-        with llm_trace.Timer("vector_search", "chroma_cloud", n_results=effective_top_k):
+        with llm_trace.Timer("vector_search", settings.vector_db_backend, n_results=effective_top_k):
             try:
                 branch_results = await asyncio.gather(
                     *[

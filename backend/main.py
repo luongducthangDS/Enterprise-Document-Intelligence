@@ -82,12 +82,14 @@ app = FastAPI(
 )
 
 DEMO_FRONTEND_ORIGIN = "https://enterprise-document-intelligence-unh1.onrender.com"
+cors_origins = [origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()]
+if settings.demo_mode and "cors_origins" not in settings.model_fields_set:
+    cors_origins.append(DEMO_FRONTEND_ORIGIN)
 
 # Middleware 1: CORS
 app.add_middleware(
     CORSMiddleware,
-    # ponytail: Render CLI không sửa được env của service có sẵn; chuyển origin này vào CORS_ORIGINS khi tiện.
-    allow_origins=settings.cors_origins.split(",") + ([DEMO_FRONTEND_ORIGIN] if settings.demo_mode else []),
+    allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

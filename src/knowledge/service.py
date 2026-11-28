@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import os
 from typing import Any
+
 from sqlalchemy.orm import Session
 
-from src.knowledge.audit import log_audit, get_audit_trail
+from src.knowledge.audit import log_audit
 from src.knowledge.extractor import extract_document_knowledge, extract_document_knowledge_via_llm
 from src.knowledge.models import (
     AuthorityLevel,
@@ -52,7 +53,7 @@ class KnowledgeService:
 
         # 2. Ingest Base Policy: 12_quy-che-cong-tac-phi.md
         if os.path.exists(base_policy_path):
-            with open(base_policy_path, "r", encoding="utf-8") as f:
+            with open(base_policy_path, encoding="utf-8") as f:
                 base_content = f.read()
         else:
             base_content = (
@@ -131,7 +132,7 @@ class KnowledgeService:
 
         # 4. Ingest Modifying Decision: mgt_dec_04_han-muc-chi-tieu-tai-chinh-q3.md
         if os.path.exists(modifying_decision_path):
-            with open(modifying_decision_path, "r", encoding="utf-8") as f:
+            with open(modifying_decision_path, encoding="utf-8") as f:
                 mod_content = f.read()
         else:
             mod_content = (

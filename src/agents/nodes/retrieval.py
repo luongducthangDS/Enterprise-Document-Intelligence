@@ -5,10 +5,9 @@ from datetime import UTC, datetime
 from functools import lru_cache, partial
 
 from src.agents.llm import acall_llm, resolve_embedding_endpoint, thinking_arg
-from src.agents.state import AgentState, RetrievedChunk
+from src.agents.state import AgentState, RetrievedChunk, unverified_retrieval_rank
 from src.config import Settings, get_settings
-from src.ingestion.indexer import collection_name_for_department, get_chroma_client, get_collection
-from src.ingestion.metadata import DEMO_ONLY_PROVENANCE
+from src.ingestion.indexer import collection_name_for_department, get_collection, get_vector_client
 from src.observability import llm_trace
 from src.retrieval.bm25 import BM25
 from src.retrieval.cache import get_cached_embedding, set_cached_embedding
@@ -20,8 +19,9 @@ from src.security import (
     runtime_upload_access_filters,
     runtime_upload_metadata_allowed,
 )
-from src.security.tenant_resolver import resolve_tenant_collection
-from src.services.fpt_client import embed_batch, rerank
+from src.security.authorization import registry_rows_snapshot
+from src.security.tenant_resolver import resolve_tenant_collection, validate_tenant_id
+from src.services.fpt_client import LLMRerankUnavailableError, embed_batch, rerank
 
 _REWRITE_SYSTEM = """Bạn giúp viết lại câu hỏi tri thức nội bộ HR hoặc Product để tìm kiếm tài liệu chính xác hơn. Giữ nguyên ý định gốc của người hỏi, nhưng diễn đạt lại rõ ràng hơn, thêm từ khoá chuyên môn liên quan nếu có thể. Chỉ trả về câu hỏi đã viết lại, không giải thích."""
 _HYBRID_QUERY_PATTERN = re.compile(r"\b(?:hybrid|wfh)\b|làm việc từ xa", re.IGNORECASE)
@@ -53,6 +53,14 @@ _RECRUITMENT_QUERY_PATTERN = re.compile(
     r"quy trình tuyển dụng|kế hoạch tuyển dụng|hội đồng tuyển dụng|tiêu chuẩn tuyển dụng|tuyển dụng nhân sự",
     re.IGNORECASE,
 )
+_OVERTIME_APPROVAL_PATTERN = re.compile(
+    r"(?=.*\b(?:OT|làm thêm(?: giờ)?|tăng ca|overtime)\b)(?=.*\b(?:duyệt|phê duyệt|đồng ý|xin phép)\b)",
+    re.IGNORECASE,
+)
+_TRAINING_OBLIGATION_PATTERN = re.compile(
+    r"(?=.*\b(?:khóa đào tạo|khóa học|đào tạo dài hạn|chi phí cao)\b)(?=.*\b(?:ký|cam kết|hợp đồng)\b)",
+    re.IGNORECASE,
+)
 
 
 def _expand_retrieval_query(query: str) -> str:
@@ -78,6 +86,10 @@ def _expand_retrieval_query(query: str) -> str:
         expansions.append("đánh giá hiệu suất, KPI, OKR, kết quả công việc, kỳ đánh giá, xếp loại thành tích")
     if _RECRUITMENT_QUERY_PATTERN.search(query):
         expansions.append("quy trình tuyển dụng, tiếp nhận nhân sự, phỏng vấn, thử việc, tiêu chuẩn tuyển dụng")
+    if _OVERTIME_APPROVAL_PATTERN.search(query):
+        expansions.append("nguyên tắc làm thêm giờ, sự đồng ý của người lao động, phê duyệt trước, quản lý trực tiếp")
+    if _TRAINING_OBLIGATION_PATTERN.search(query):
+        expansions.append("hợp đồng đào tạo, ký trước khi tham gia, định nghĩa khóa học dài hạn hoặc chi phí cao")
     disciplinary_match = _DISCIPLINARY_ABSENCE_QUERY_PATTERN.search(query)
     if disciplinary_match:
         # Regression qa_122: câu hỏi nói "tự ý nghỉ/chưa được phê duyệt", còn
@@ -165,9 +177,12 @@ def _metadata_lifecycle_allowed(metadata: dict, query_date_ymd: int) -> bool:
 
 def _metadata_authorized(metadata: dict, user_context: UserContext, allowed_files: set[str]) -> bool:
     """Defense-in-depth ACL used after vector and lexical retrieval."""
-    registry_allowed = str(metadata.get("source_file") or "") in allowed_files
-    runtime_allowed = runtime_upload_metadata_allowed(user_context, metadata)
-    return registry_allowed or runtime_allowed
+    if metadata.get("tenant") != validate_tenant_id(user_context.tenant_id):
+        return False
+    return (
+        str(metadata.get("source_file") or "") in allowed_files
+        or runtime_upload_metadata_allowed(user_context, metadata)
+    )
 
 
 def _provenance_filter(settings: Settings, user_context: UserContext | None = None) -> dict:
@@ -182,6 +197,7 @@ def _provenance_filter(settings: Settings, user_context: UserContext | None = No
     )
     conditions = [
         file_condition,
+        {"tenant": validate_tenant_id(user_context.tenant_id)},
         *_lifecycle_conditions(int(datetime.now(UTC).strftime("%Y%m%d"))),
     ]
     return {"$and": conditions}
@@ -231,9 +247,11 @@ async def detect_department_scope_denial(
 ) -> str | None:
     """Detect relevant department-only evidence without exposing its contents."""
     query_date_ymd = int(datetime.now(UTC).strftime("%Y%m%d"))
+    tenant = validate_tenant_id(user_context.tenant_id)
+    where = {"$and": [{"tenant": tenant}, *_lifecycle_conditions(query_date_ymd)]}
     try:
         result = await asyncio.to_thread(
-            partial(collection.query, where={"$and": _lifecycle_conditions(query_date_ymd)}, include=["metadatas", "distances"]),
+            partial(collection.query, where=where, include=["metadatas", "distances"]),
             query_embeddings=[embedding],
             n_results=min(3, settings.retrieval_top_k),
         )
@@ -242,8 +260,15 @@ async def detect_department_scope_denial(
 
     metadatas = (result.get("metadatas") or [[]])[0]
     distances = (result.get("distances") or [[]])[0]
+    if not metadatas:
+        return None
+    registry = registry_rows_snapshot()
+    tenant_files = {row.source_file for row in registry if row.tenant.strip().lower() == tenant}
+    foreign_files = {row.source_file for row in registry} - tenant_files
     user_department = canonical_department(user_context.department)
     for metadata, distance in zip(metadatas, distances):
+        if metadata.get("tenant") != tenant or metadata.get("source_file") in foreign_files:
+            continue
         if float(distance) > settings.retrieval_max_distance:
             continue
         if str(metadata.get("access_scope", "")).upper() != "DEPARTMENT":
@@ -257,20 +282,25 @@ async def detect_department_scope_denial(
 def _collection(collection_name: str | None = None):
     """Cache collection theo tên tiến trình — định tuyến linh hoạt theo từng tenant."""
     settings = get_settings()
-    client = get_chroma_client(settings)
+    client = get_vector_client(settings)
     name = collection_name or settings.chroma_collection_name
     return get_collection(client, name)
 
 
-@lru_cache
-def _bm25_index(collection_name: str | None = None) -> BM25 | None:
-    """Corpus BM25 tải MỘT LẦN cho từng collection tenant và lưu 100% trong RAM."""
+def _bm25_index(collection_name: str | None = None, tenant: str | None = None) -> BM25 | None:
+    """Fall back to dense retrieval for this request if the corpus cannot be loaded."""
     try:
-        col = _collection(collection_name)
-        result = col.get(include=["documents", "metadatas"])
+        return _load_bm25_index(collection_name, tenant)
     except Exception as e:  # noqa: BLE001
         print(f"[hybrid] không tải được corpus BM25 cho '{collection_name}': {type(e).__name__}: {e}")
         return None
+
+
+@lru_cache
+def _load_bm25_index(collection_name: str | None, tenant: str | None) -> BM25 | None:
+    """Cache successful corpus loads. A transport failure can recover on the next request."""
+    col = _collection(collection_name)
+    result = col.get(where={"tenant": tenant} if tenant else None, include=["documents", "metadatas"])
     raw_ids = result.get("ids") or []
     raw_documents = result.get("documents") or []
     raw_metadatas = result.get("metadatas") or []
@@ -278,6 +308,8 @@ def _bm25_index(collection_name: str | None = None) -> BM25 | None:
     documents = []
     metadatas = []
     for cid, doc, meta in zip(raw_ids, raw_documents, raw_metadatas):
+        if tenant and (meta or {}).get("tenant") != tenant:
+            continue
         if not meta or (meta.get("publication_status", "active") == "active" and meta.get("retrieval_enabled", True) is not False):
             ids.append(cid)
             documents.append(doc)
@@ -383,7 +415,8 @@ async def retrieval_node(state: AgentState) -> dict:
         ))
 
     async def _warmup_bm25_async() -> None:
-        await asyncio.to_thread(_bm25_index, collection_name)
+        if settings.use_hybrid:
+            await asyncio.to_thread(_bm25_index, collection_name, validate_tenant_id(user_context.tenant_id))
 
     search_query = _expand_retrieval_query(query)
     with llm_trace.Timer("retrieval_prep", "embed+acl+bm25"):  # giai đoạn, không phải lời gọi model
@@ -394,14 +427,15 @@ async def retrieval_node(state: AgentState) -> dict:
         )
     embed_ms = round((time.perf_counter() - t_embed_start) * 1000)
 
-    with llm_trace.Timer("chroma_init", "chroma_cloud"):
+    with llm_trace.Timer("chroma_init" if settings.vector_db_backend != "pgvector" else "pgvector_init",
+                         settings.vector_db_backend):
         collection = _collection(collection_name)
 
     t_search_start = time.perf_counter()
     filters = _retrieval_filters(settings, user_context)
     ids, documents, metadatas, distances = [], [], [], []
     if embedding:
-        with llm_trace.Timer("vector_search", "chroma_cloud", n_results=settings.retrieval_top_k):
+        with llm_trace.Timer("vector_search", settings.vector_db_backend, n_results=settings.retrieval_top_k):
             try:
                 branch_results = await asyncio.gather(
                     *[
@@ -419,7 +453,7 @@ async def retrieval_node(state: AgentState) -> dict:
                 metadatas = (result.get("metadatas") or [[]])[0]
                 distances = (result.get("distances") or [[]])[0]
             except Exception as e:
-                print(f"[vector_search] Chroma query warning ({type(e).__name__}: {e})")
+                print(f"[vector_search] {settings.vector_db_backend} query warning ({type(e).__name__})")
     search_ms = round((time.perf_counter() - t_search_start) * 1000)
 
     query_date_ymd = int(datetime.now(UTC).strftime("%Y%m%d"))
@@ -448,10 +482,20 @@ async def retrieval_node(state: AgentState) -> dict:
     rerank_ms = 0
     if settings.use_reranker and chunks:
         t_rerank_start = time.perf_counter()
+        ranking_query = query
+        if settings.llm_provider == "gemini":
+            original = state.get("query") or query
+            if original.strip() != query.strip():
+                # The tool query finds candidates. The full question supplies the
+                # subject and conditions that a short tool rewrite can omit.
+                ranking_query = f"Câu hỏi gốc: {original}\nTrọng tâm lượt tìm: {query}"
+        rerank_options = {}
+        if settings.local_reranker_dir:
+            rerank_options["fallback_query"] = state.get("query") or query
         if _is_multi_source_query(query):
-            chunks = await _arerank(query, chunks, diversify_sources=True)
+            chunks = await _arerank(ranking_query, chunks, diversify_sources=True, **rerank_options)
         else:
-            chunks = await _arerank(query, chunks)
+            chunks = await _arerank(ranking_query, chunks, **rerank_options)
         rerank_ms = round((time.perf_counter() - t_rerank_start) * 1000)
 
     total_retrieval_ms = round((time.perf_counter() - t_retrieval_start) * 1000)
@@ -488,18 +532,20 @@ async def _amerge_bm25(
     dense_ids: list[str],
     chunk_map: dict[str, RetrievedChunk],
     settings: Settings,
-    user_context: UserContext | None = None,
+    user_context: UserContext,
     collection_name: str | None = None,
 ) -> dict[str, RetrievedChunk]:
     """Trộn thêm ứng viên BM25 (RRF) theo đúng tenant collection và kiểm tra quyền ACL."""
-    bm25 = await asyncio.to_thread(_bm25_index, collection_name)
+    # The original dense result may contain rows already removed by ACL or lifecycle checks.
+    # Filter before assigning ranks so rejected IDs cannot occupy the shortlist.
+    dense_ids = [chunk_id for chunk_id in dense_ids if chunk_id in chunk_map]
+    tenant = validate_tenant_id(user_context.tenant_id)
+    bm25 = await asyncio.to_thread(_bm25_index, collection_name, tenant)
     if bm25 is None:
         return chunk_map
 
     auth_engine = get_authorization_engine()
-    allowed_files = set(auth_engine.get_authorized_source_files(user_context or UserContext(department="GENERAL")))
-
-    # Lấy ứng viên BM25
+    allowed_files = set(auth_engine.get_authorized_source_files(user_context))
     bm25_candidates = [cid for cid, _ in bm25.top_k(query, k=settings.bm25_top_k * 2)]
     missing_ids = [cid for cid in bm25_candidates if cid not in chunk_map]
     if missing_ids:
@@ -507,68 +553,42 @@ async def _amerge_bm25(
         query_date_ymd = int(datetime.now(UTC).strftime("%Y%m%d"))
         doc_map = getattr(bm25, "doc_map", {})
         meta_map = getattr(bm25, "meta_map", {})
+
+        def add_candidate(chunk_id: str, text: str, meta: dict) -> None:
+            if not _metadata_authorized(meta, user_context, allowed_files):
+                return
+            lifecycle = meta
+            if meta.get("source_file") in allowed_files:
+                lifecycle = {
+                    "publication_status": "active",
+                    "artifact_state": "frozen",
+                    "retrieval_enabled": True,
+                    "effective_date_ymd": 1,
+                    "expiry_date_ymd": 99991231,
+                    **meta,
+                }
+            if _metadata_lifecycle_allowed(lifecycle, query_date_ymd):
+                chunk_map[chunk_id] = _to_chunk(chunk_id, text, meta, fallback_distance)
+
         unresolved_ids = []
         for chunk_id in missing_ids:
             text = doc_map.get(chunk_id)
             meta = meta_map.get(chunk_id)
             if text and meta:
-                sf = meta.get("source_file", "")
-                registry_allowed = sf in allowed_files
-                runtime_allowed = user_context is not None and runtime_upload_metadata_allowed(user_context, meta)
-                if registry_allowed:
-                    publication_status = meta.get("publication_status", "active")
-                    artifact_state = meta.get("artifact_state", "frozen")
-                    retrieval_enabled = meta.get("retrieval_enabled", True)
-                    effective_date_ymd = int(meta.get("effective_date_ymd", 1))
-                    expiry_date_ymd = int(meta.get("expiry_date_ymd", 99991231))
-                else:
-                    publication_status = meta.get("publication_status")
-                    artifact_state = meta.get("artifact_state")
-                    retrieval_enabled = meta.get("retrieval_enabled")
-                    effective_date_ymd = int(meta.get("effective_date_ymd", 99991231))
-                    expiry_date_ymd = int(meta.get("expiry_date_ymd", 0))
-                lifecycle_allowed = (
-                    publication_status == "active"
-                    and artifact_state == "frozen"
-                    and retrieval_enabled is True
-                    and effective_date_ymd <= query_date_ymd
-                    and expiry_date_ymd >= query_date_ymd
-                )
-                if lifecycle_allowed and (registry_allowed or runtime_allowed):
-                    chunk_map[chunk_id] = _to_chunk(chunk_id, text, meta, fallback_distance)
+                add_candidate(chunk_id, text, meta)
             else:
                 unresolved_ids.append(chunk_id)
 
         if unresolved_ids:
             coll = _collection(collection_name)
-            fetched = await asyncio.to_thread(coll.get, ids=unresolved_ids, include=["documents", "metadatas"])
+            fetched = await asyncio.to_thread(
+                coll.get, ids=unresolved_ids, where={"tenant": tenant}, include=["documents", "metadatas"],
+            )
             for chunk_id, text, meta in zip(
                 fetched.get("ids") or [], fetched.get("documents") or [], fetched.get("metadatas") or []
             ):
-                sf = meta.get("source_file", "")
-                registry_allowed = sf in allowed_files
-                runtime_allowed = user_context is not None and runtime_upload_metadata_allowed(user_context, meta)
-                if registry_allowed:
-                    publication_status = meta.get("publication_status", "active")
-                    artifact_state = meta.get("artifact_state", "frozen")
-                    retrieval_enabled = meta.get("retrieval_enabled", True)
-                    effective_date_ymd = int(meta.get("effective_date_ymd", 1))
-                    expiry_date_ymd = int(meta.get("expiry_date_ymd", 99991231))
-                else:
-                    publication_status = meta.get("publication_status")
-                    artifact_state = meta.get("artifact_state")
-                    retrieval_enabled = meta.get("retrieval_enabled")
-                    effective_date_ymd = int(meta.get("effective_date_ymd", 99991231))
-                    expiry_date_ymd = int(meta.get("expiry_date_ymd", 0))
-                lifecycle_allowed = (
-                    publication_status == "active"
-                    and artifact_state == "frozen"
-                    and retrieval_enabled is True
-                    and effective_date_ymd <= query_date_ymd
-                    and expiry_date_ymd >= query_date_ymd
-                )
-                if lifecycle_allowed and (registry_allowed or runtime_allowed):
-                    chunk_map[chunk_id] = _to_chunk(chunk_id, text, meta, fallback_distance)
+                if meta:
+                    add_candidate(chunk_id, text, meta)
 
     valid_bm25_ids = [cid for cid in bm25_candidates if cid in chunk_map][: settings.bm25_top_k]
     if not settings.use_glm and settings.llm_provider != "gemini":
@@ -580,30 +600,11 @@ async def _amerge_bm25(
         fused = reciprocal_rank_fusion([dense_ids, valid_bm25_ids], k=settings.rrf_k)
         fused_ids = [cid for cid, _ in fused[: settings.retrieval_top_k]]
 
-    return {cid: chunk_map[cid] for cid in fused_ids if cid in chunk_map}
-
-
-def _round_robin_sources(
-    chunks: list[RetrievedChunk],
-    top_k: int = 5,
-    limit: int | None = None,
-) -> list[RetrievedChunk]:
-    """Lấy vòng tròn xen kẽ các source_file khác nhau."""
-    from collections import defaultdict
-
-    by_source: dict[str, list[RetrievedChunk]] = defaultdict(list)
-    for c in chunks:
-        by_source[c["source_file"]].append(c)
-
-    result: list[RetrievedChunk] = []
-    sources = list(by_source.keys())
-    idx = 0
-    while len(result) < top_k and any(by_source.values()):
-        src = sources[idx % len(sources)]
-        if by_source[src]:
-            result.append(by_source[src].pop(0))
-        idx += 1
-    return result
+    fused_chunks = {cid: chunk_map[cid] for cid in fused_ids if cid in chunk_map}
+    if valid_bm25_ids and not settings.use_reranker:
+        for rank, chunk in enumerate(fused_chunks.values(), start=1):
+            chunk["hybrid_rank"] = rank
+    return fused_chunks
 
 
 async def _arerank(
@@ -611,6 +612,7 @@ async def _arerank(
     chunks: list[RetrievedChunk],
     *,
     diversify_sources: bool = False,
+    fallback_query: str | None = None,
 ) -> list[RetrievedChunk]:
     """Xếp hạng lại các đoạn trích. Khi USE_GLM=OFF tự động dùng OpenAI gpt-4o-mini LLM Reranker, khi ON dùng FPT Cross-Encoder."""
     if not chunks:
@@ -631,6 +633,31 @@ async def _arerank(
             api_key=r_api_key,
             top_n=target_top_n,
         )
+    except LLMRerankUnavailableError:
+        # Already authorized. Local model scores have no production calibration,
+        # so keep the fallback rank and require the same downstream verification.
+        if settings.local_reranker_dir:
+            try:
+                from src.retrieval.local_reranker import rank_candidates
+
+                ordered_indices = await asyncio.to_thread(
+                    rank_candidates, fallback_query or query, [chunk["text"] for chunk in chunks],
+                    settings.local_reranker_dir,
+                )
+                model_ids = [chunks[index]["chunk_id"] for index in ordered_indices]
+                hybrid_ids = [chunk["chunk_id"] for chunk in chunks]
+                # Give the local model twice the weight of the hybrid order.
+                fused = reciprocal_rank_fusion([model_ids, model_ids, hybrid_ids], k=20)
+                by_id = {chunk["chunk_id"]: chunk for chunk in chunks}
+                chunks = [by_id[chunk_id] for chunk_id, _ in fused]
+                if diversify_sources:
+                    chunks = _round_robin_sources(chunks, settings.rerank_top_k)
+            except Exception as error:  # noqa: BLE001
+                print(f"[rerank] Local reranker unavailable: {type(error).__name__}")
+        return [
+            {**chunk, "score": None, "fallback_rank": rank}
+            for rank, chunk in enumerate(chunks[:settings.rerank_top_k], start=1)
+        ]
     except Exception as e:  # noqa: BLE001
         print(f"[rerank] fail-closed do lỗi {type(e).__name__}: {e}")
         return []
@@ -641,9 +668,10 @@ async def _arerank(
             chunk = chunks[index]
             chunk["score"] = score
             reranked.append(chunk)
+    candidate_order = {chunk["chunk_id"]: index for index, chunk in enumerate(chunks)}
     ordered = sorted(
         reranked,
-        key=lambda chunk: (-(chunk.get("score") or 0.0), chunk["chunk_id"]),
+        key=lambda chunk: (-(chunk.get("score") or 0.0), candidate_order[chunk["chunk_id"]]),
     )
     if diversify_sources:
         eligible = [chunk for chunk in ordered if (chunk.get("score") or 0.0) >= settings.rerank_min_score]
@@ -660,12 +688,17 @@ def grade_node(state: AgentState) -> dict:
     if scored:
         relevant = [c for c in scored if c["score"] >= settings.rerank_min_score]
     else:
-        relevant = [c for c in chunks if c["distance"] <= settings.retrieval_max_distance]
+        relevant = [
+            c for c in chunks if unverified_retrieval_rank(c) is not None or c["distance"] <= settings.retrieval_max_distance
+        ]
 
     grade_ms = round((time.perf_counter() - t_grade_start) * 1000, 2)
     print(f"[TIMING] [grade] {grade_ms}ms | input_chunks={len(chunks)} -> relevant_chunks={len(relevant)}")
 
-    return {"retrieved_chunks": relevant}
+    return {
+        "retrieved_chunks": relevant,
+        "retrieval_verification_required": any(unverified_retrieval_rank(c) is not None for c in relevant),
+    }
 
 
 async def rewrite_node(state: AgentState) -> dict:
